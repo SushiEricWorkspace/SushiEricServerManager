@@ -36,8 +36,6 @@ dependencyResolutionManagement {
                     "sushieric-datamodel-editor-dev"
                 )
                 includeModule("io.github.sushiericworkspace", "sushieric-datamodel-host-adapter-dev")
-                if (providers.gradleProperty("postgresPortValidation").orNull == "true")
-                    includeModule("io.github.sushiericworkspace", "sushieric-datamodel-mod-dev")
             }
         }
         maven {
@@ -48,6 +46,7 @@ dependencyResolutionManagement {
                     "io.github.sushiericworkspace",
                     "sushieric-datamodel"
                 )
+                includeModule("io.github.sushiericworkspace", "sushieric-datamodel-host-adapter")
             }
         }
         maven {
@@ -61,7 +60,7 @@ dependencyResolutionManagement {
         }
         maven {
             name = "combatCoreRelease"
-            url = uri("../.combat-core-release-repository")
+            url = uri(providers.gradleProperty("combatCoreReleaseRepository").orElse("../.combat-core-release-repository").get())
             content {
                 includeModule("io.github.sushiericworkspace", "sushieric-combat-core")
             }

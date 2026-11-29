@@ -71,13 +71,10 @@ if (releaseTaskRequested && dataModelReleaseVersion == null) {
 }
 
 val dataModelDevelopmentCoordinate = developmentInput("dataModelDevelopmentCoordinate").orNull
-// 正式発行前の利用側portだけに使い、Core自身のPG受入とは区別します。
+// 固定正式版による利用側PG検証。包装・起動は検証runnerの対象外です。
 val postgresPortValidation = providers.gradleProperty("postgresPortValidation").orNull == "true"
 if (postgresPortValidation) {
-    check(dataModelReleaseVersion == null && !releaseTaskRequested)
-    check(File(developmentInput("dataModelDevelopmentRepository").get()).isAbsolute) {
-        "task検証には絶対repositoryを指定してください。"
-    }
+    check(dataModelReleaseVersion == "0.4.0" && !releaseTaskRequested)
 }
 if (dataModelDevelopmentCoordinate != null && (dataModelReleaseVersion != null || !Regex(
         """io\.github\.sushiericworkspace:sushieric-datamodel-editor-dev:0\.1\.0-dev\.[a-zA-Z0-9.-]+"""
@@ -114,7 +111,7 @@ if (combatCoreDataModelCoordinate != null) {
     }
     val expectedVersion = dataModelDevelopmentCoordinate?.substringAfterLast(':') ?: dataModelReleaseVersion
     if (!combatCoreDataModelCoordinate.startsWith(expectedPrefix) ||
-        (!postgresPortValidation && expectedVersion != null && combatCoreDataModelCoordinate.substringAfterLast(':') != expectedVersion)) {
+        (expectedVersion != null && combatCoreDataModelCoordinate.substringAfterLast(':') != expectedVersion)) {
         throw GradleException("CombatCoreが使用するDataModelとManagerのDataModelは同じ発行版を指定してください。")
     }
 }
@@ -731,7 +728,7 @@ val verifyReleaseContents = tasks.register("verifyReleaseContents") {
             "CombatCore artifactの実DataModel依存が指定と一致しません: $actualCoreDataModelCoordinate / $combatCoreDataModelCoordinate"
         }
         check(dataModelFiles.single().name.contains(
-            (if (postgresPortValidation) dataModelDependency else combatCoreDataModelCoordinate!!).substringAfterLast(':'))) {
+            combatCoreDataModelCoordinate!!.substringAfterLast(':'))) {
             "CombatCoreとruntimeのSushiEricDataModel発行版が一致しません: $combatCoreDataModelCoordinate / ${dataModelFiles.single().name}"
         }
         combatCoreReleaseVersion?.let { expected ->
@@ -749,7 +746,6 @@ val verifyReleaseContents = tasks.register("verifyReleaseContents") {
 }
 
 val recordCombatCoreDependency = tasks.register("recordCombatCoreDependency") {
-    onlyIf { !postgresPortValidation }
     group = "verification"
     description = "固定されたCombatCoreとDataModelの座標・hash・ソースcommitを記録します"
     dependsOn(verifyReleaseContents)
@@ -796,29 +792,34 @@ tasks.check { dependsOn(verifyReleaseContents, recordCombatCoreDependency) }
 
 if (postgresPortValidation) {
     val hostRuntime = configurations.create("postgresPortHostRuntime")
-    val hostCoordinate = "io.github.sushiericworkspace:sushieric-datamodel-host-adapter-dev:" +
-        requireNotNull(dataModelDevelopmentCoordinate).substringAfterLast(':') + ":runtime@zip"
+    val hostCoordinate = "io.github.sushiericworkspace:sushieric-datamodel-host-adapter:" +
+        requireNotNull(dataModelReleaseVersion).substringAfterLast(':') + ":runtime@zip"
+    check(combatCoreReleaseVersion == "0.2.0")
     dependencies.add(hostRuntime.name, hostCoordinate)
     val verifyPort = tasks.register("verifyPostgresPortInputs") {
         inputs.files(hostRuntime, configurations.runtimeClasspath)
         val editorHash = providers.gradleProperty("postgresPortEditorSha256")
         val hostHash = providers.gradleProperty("postgresPortHostSha256")
+        val coreHash = providers.gradleProperty("postgresPortCoreSha256")
         doLast {
             fun hash(file: File) = MessageDigest.getInstance("SHA-256").digest(file.readBytes())
                 .joinToString("") { "%02x".format(it) }
             val editor = configurations.runtimeClasspath.get().files.single {
-                it.name.startsWith("sushieric-datamodel-editor-dev-")
+                it.name == "sushieric-datamodel-$dataModelReleaseVersion.jar"
             }
             val host = hostRuntime.singleFile
-            check(hash(editor) == editorHash.get() && hash(host) == hostHash.get()) {
-                "固定task Editor/Hostのhashが一致しません。"
+            val core = configurations.runtimeClasspath.get().files.single {
+                it.name == "sushieric-combat-core-$combatCoreReleaseVersion.jar"
+            }
+            check(hash(editor) == editorHash.get() && hash(host) == hostHash.get() && hash(core) == coreHash.get()) {
+                "正式版DataModel/Host/Coreのhashが一致しません。"
             }
             val report = layout.buildDirectory.file("reports/postgres-port-inputs.txt").get().asFile
             report.parentFile.mkdirs()
-            report.writeText(listOf("task検証専用・正式配布とCoreのPG受入は未実施",
+            report.writeText(listOf("正式GAVによるManager利用側検証・包装とCore自身のPG受入は対象外",
                 "editor=$dataModelDependency", "editor.sha256=${hash(editor)}",
                 "host=$hostCoordinate", "host.sha256=${hash(host)}",
-                "core=$combatCoreDependency", "core.dataModel=${resolvedCombatCoreDataModelCoordinate()}")
+                "core=$combatCoreDependency", "core.sha256=${hash(core)}", "core.dataModel=${resolvedCombatCoreDataModelCoordinate()}")
                 .joinToString("\n") + "\n")
         }
     }

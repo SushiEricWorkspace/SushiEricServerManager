@@ -43,7 +43,7 @@ DB送信先は受付時の接続に固定し、送信先の呼出しでは相関
 
 ## 検証と正式化
 
-`scripts/verify-postgres-port.py`はWindowsのtask専用検証です。絶対repository・task作業領域・JDK25・固定Core座標を明示し、DataModel #171の不変task GAVの8 artifactをSHA-256照合します。Gradleの`postgresPortValidation`はEditor/Hostの利用側検証だけを許可し、正式包装/releaseを拒否します。Coreの宣言済みDataModelとtask Editorの版差は検証報告に残し、CoreのPG受入成功とは扱いません。
+`scripts/verify-postgres-port.py`はWindowsで正式版DataModel 0.4.0（Host adapterを含む）とCombatCore 0.2.0を検証します。`--repository`と`--core-repository`に正式成果物を保存した絶対Maven repository、`--work-root`に専用作業領域、`--java-home`にJDK25を指定します。DataModel JAR/POM、Host ZIP/POM、Core JAR/POM/moduleの7件をRelease添付`input-lock.json`由来の固定SHA-256と照合します。Gradleでも実解決したDataModel/Host/CoreのhashとCoreが参照するDataModel版を検査し、`build/reports/postgres-port-inputs.txt`と`combat-core-dependencies.properties`へ記録します。task版の混入・DataModel版差は許可しません。包装・releaseはこの検証モードの対象外です。
 
 通常unitと非表示JavaFX/FXML、Local/SSHのframe/EOF・timeout・旧応答、固定Host ZIP/JDK21＋専用PG18.7で履歴と編集・注入拒否・容量失敗を検証します。PG試験は`postgresPortTest`を指定し、`--host-java-home`も必須です。RAM24GiB・C:100GiBの資源ゲートとtask専用port・正常停止確認を使用します。通常buildのRAMは16GiB以上です。
 
@@ -51,4 +51,4 @@ DB送信先は受付時の接続に固定し、送信先の呼出しでは相関
 
 Monocle 21.0.2はJavaFX 27で`_supportsExtendedWindows()`が不足し、Stage生成に失敗します。先行portは同梱Headlessの限定受入とし、window/native受入は保留します。既存WindowSizingTestの過大SceneでのHeadless描画例外とWindowSizePersistenceTestの画面種別遷移例外も、既存不具合/Headless制約として保留します。同梱Headlessの仮想画面は1000×1000のため、レイアウト試験の通常幅は利用可能画面に合わせ、最小850×600の条件を維持します。
 
-正式版はDataModel #144の正式GAV/hashと対応Coreの確定後に切り替えます。task版によるbuild成功を正式配布成功と混同しません。ManagementはMod停止vector全件とWindows wire3 BOUNDの非秘密参照をManager試験で消費します。wire3の認証・起動profile・descriptor・supervisorはmanaged側の契約であり、通常WebSocketへ独自に持ち込みません。実ModとのWebSocket結合、実SSHホスト、macOS、managed結合、実画面の物理操作は後続受入です。
+正式依存はDataModel `v0.4.0`（`aa0a3b7ed4221eae79c82acde15db536620548ca`）とCombatCore `v0.2.0`（`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`）です。Release添付lockとタグcommitを照合し、Packagesから取得した同じbytesを検証repositoryへ配置します。build成功とインストーラー・実機受入の成功は区別します。ManagementはMod停止vector全件とWindows wire3 BOUNDの非秘密参照をManager試験で消費します。wire3の認証・起動profile・descriptor・supervisorはmanaged側の契約であり、通常WebSocketへ独自に持ち込みません。実ModとのWebSocket結合、実SSHホスト、macOS、managed結合、実画面の物理操作は後続受入です。
