@@ -1,4 +1,4 @@
-"""固定task GAVでManagerのPG先行portだけを検証する。正式配布・CoreのPG受入は行わない。"""
+"""正式版DataModel 0.4.0 / CombatCore 0.2.0でManagerのPG接続を検証する。"""
 import argparse
 import ctypes
 import hashlib
@@ -8,24 +8,27 @@ import shutil
 import subprocess
 import time
 
-VERSION = "0.1.0-dev.20261127210110513.86e5742c-78db-44fe-918d-5a69dfb7ca64"
+VERSION = "0.4.0"
+CORE_VERSION = "0.2.0"
+DATAMODEL_COMMIT = "aa0a3b7ed4221eae79c82acde15db536620548ca"
+CORE_COMMIT = "9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65"
 GROUP = "io.github.sushiericworkspace"
 HASHES = {
-    "sushieric-datamodel-editor-dev": {
-        "jar": "a01715ad7a2353b95b382761f87496189be87b27447645675085c90b6cd32cc7",
-        "pom": "543b8997654f09b800d9d7defddabfb83575b4d52b1b53fb5dfe03451cb303a9",
-        "module": "d60dfa6d36aa97db913d7bc5133b4d1afb27f92b6cbd135275117c73da53e404",
+    "sushieric-datamodel": {
+        "jar": "34bc692bce82cb9c8a0fcc53206ce6c0e90c03749eb7f56e315cbe0eb7495abb",
+        "pom": "8986271cdb95ae0fe092384ebe7cde7e9ec3c7b6f98a332f8ea8f1b09774eb63"
     },
-    "sushieric-datamodel-host-adapter-dev": {
-        "runtime.zip": "805e83aadcf88153315f822b1a0b89f3bad7766bf050db5d1dd2376cad45bbee",
-        "pom": "4ef589f743a0c9796c5c147ad2d32cf24a0064fb80c8ee9f376bab70aa628aec",
+    "sushieric-datamodel-host-adapter": {
+        "runtime.zip": "4bc9d3e7a11f0f8a3443778f900917a15a7924a5df3a8e521d4decbab6574986",
+        "pom": "7e659661446a2badd5afe009650cc27f6a5fa8b04eec348bc78cf4feb48d0b66"
     },
-    "sushieric-datamodel-mod-dev": {
-        "jar": "a01715ad7a2353b95b382761f87496189be87b27447645675085c90b6cd32cc7",
-        "pom": "3d6b4269d842ca03006d4ccc24a2d15d9eafd0ae23f84efd6865caa413641036",
-        "module": "a9e887c5b4cac42ad0bc0774155475f50357ece42f5213195aad630a4c33c953",
-    },
+    "sushieric-combat-core": {
+        "jar": "0fd15aa22caf19aab6af75cdde41031fd7c075d4a498dbec555c450315e118e7",
+        "pom": "550d5d648a4334cfc54a06888a1efd9e0e31bff88743c595df275828999b7d24",
+        "module": "80ff4c221fdbb022e7d71a1225b302c71cfef0377d3c6a3b899946593a201b5c"
+    }
 }
+
 
 def resources():
     class Memory(ctypes.Structure):
@@ -42,8 +45,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, required=True)
     parser.add_argument("--core-repository", type=Path, required=True)
-    parser.add_argument("--core-coordinate", required=True)
-    parser.add_argument("--core-datamodel-coordinate", required=True)
     parser.add_argument("--work-root", type=Path, required=True)
     parser.add_argument("--java-home", type=Path, required=True)
     parser.add_argument("--host-java-home", type=Path)
@@ -62,11 +63,12 @@ def main():
             (args.repository, args.core_repository, args.work_root, args.java_home)):
         parser.error("今回の検証はWindowsと明示した絶対pathを必要とします")
     for module, extensions in HASHES.items():
+        repository, version = (args.core_repository, CORE_VERSION) if module == "sushieric-combat-core" else (args.repository, VERSION)
         for extension, expected in extensions.items():
             suffix = "-runtime.zip" if extension == "runtime.zip" else "." + extension
-            path = args.repository / GROUP.replace(".", "/") / module / VERSION / (module + "-" + VERSION + suffix)
+            path = repository / GROUP.replace(".", "/") / module / version / (module + "-" + version + suffix)
             if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-                raise ValueError("固定task artifactのhash不一致: " + path.name)
+                raise ValueError("正式版artifactのhash不一致: " + path.name)
     until = time.monotonic() + 6 * 60 * 60
     while True:
         ram, disk = resources()
@@ -113,13 +115,16 @@ allprojects {
         "-Pkotlin.compiler.execution.strategy=in-process", "-PpostgresPortValidation=true",
         "-PpostgresPortWorkRoot=" + str(work),
         "-PpostgresPortHostJavaHome=" + str(args.host_java_home or args.java_home),
-        "-PdataModelDevelopmentCoordinate=" + GROUP + ":sushieric-datamodel-editor-dev:" + VERSION,
-        "-PdataModelDevelopmentRepository=" + str(args.repository),
-        "-PcombatCoreDevelopmentRepository=" + str(args.core_repository),
-        "-PcombatCoreDevelopmentCoordinate=" + args.core_coordinate,
-        "-PcombatCoreDataModelCoordinate=" + args.core_datamodel_coordinate,
-        "-PpostgresPortEditorSha256=" + HASHES["sushieric-datamodel-editor-dev"]["jar"],
-        "-PpostgresPortHostSha256=" + HASHES["sushieric-datamodel-host-adapter-dev"]["runtime.zip"]]
+        "-PdataModelReleaseVersion=" + VERSION,
+        "-PdataModelReleaseRepository=" + str(args.repository),
+        "-PcombatCoreReleaseRepository=" + str(args.core_repository),
+        "-PcombatCoreReleaseVersion=" + CORE_VERSION,
+        "-PdataModelSourceCommit=" + DATAMODEL_COMMIT,
+        "-PcombatCoreSourceCommit=" + CORE_COMMIT,
+        "-PcombatCoreDataModelCoordinate=" + GROUP + ":sushieric-datamodel:" + VERSION,
+        "-PpostgresPortEditorSha256=" + HASHES["sushieric-datamodel"]["jar"],
+        "-PpostgresPortHostSha256=" + HASHES["sushieric-datamodel-host-adapter"]["runtime.zip"],
+        "-PpostgresPortCoreSha256=" + HASHES["sushieric-combat-core"]["jar"]]
     for pattern in args.tests:
         command.extend(["--tests", pattern])
     import msvcrt
