@@ -7,13 +7,39 @@ import io.github.sushiericworkspace.sushiericservermanager.communication.managed
 import io.github.sushiericworkspace.sushiericservermanager.communication.managed.ManagedTarget
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.EditorDocumentSource
 import java.util.UUID
+import io.github.sushiericworkspace.sushiericservermanager.communication.managed.SupervisorClient
+import io.github.sushiericworkspace.sushiericservermanager.communication.managed.ManagedMode
+import io.github.sushiericworkspace.sushiericservermanager.communication.managed.ManagedOfflineShopTransport
+import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopEditorStore
+import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopSaveSession
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterRequest
+import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunBinding
+import io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.mutable.MutableShopProductData
 import io.github.sushiericworkspace.sushiericservermanager.communication.managed.SupervisorFailure
 import io.github.sushiericworkspace.sushiericservermanager.update.ManagerCompatibility
 import kotlinx.serialization.json.*
 import java.nio.file.Files
 
 /** 管理rootのhandleを持たず、監督経由のUTF-8本文をSushiEricDataModelの既存Serializerへ渡します。 */
-class ManagedEditorDataStore(val session: ManagedSession, private val compatibility: ManagerCompatibility) : EditorDataStore {
+class ManagedEditorDataStore(val session: ManagedSession, private val compatibility: ManagerCompatibility,
+    reconnect: () -> SupervisorClient = { session.profile.freshClient() }
+) : EditorDataStore {
+    init { session.compatibilityWritable = compatibility.writable }
+    private val offline = session.profile.mode == ManagedMode.OFFLINE_PG
+    private val transport = if (offline) ManagedOfflineShopTransport(session, reconnect) else null
+    override val shopProducts: ShopEditorStore? = transport?.let { adapter ->
+        ShopEditorStore(ShopSaveSession(adapter, session.workspace.resolve("shop-pending.json").toPath()),
+            writable = { isWritable }, canReconcileOriginal = adapter::canReconcileOriginal,
+            completeOriginal = adapter::confirmed)
+    }
+    override fun closeDatabase() { shopProducts?.close() }
+    override fun canReconcileProduct(request: HostAdapterRequest, binding: PostgresRunBinding?): Boolean =
+        transport?.let { binding == it.databaseBinding() && it.canReconcileOriginal(request) } == true
+    override fun prepareProductReconcile(request: HostAdapterRequest, binding: PostgresRunBinding?) {
+        val adapter = transport ?: return
+        if (binding != adapter.databaseBinding()) return
+        try { adapter.attachLookup(request) } catch (_: Exception) { /* 元要求と台帳を保全します。 */ }
+    }
     override val kind = EditorDataStoreKind.REMOTE
     override val identity = "managed-${session.identity}"
     override val documentSource: EditorDocumentSource.Server = when (val target = session.profile.target) {
@@ -30,14 +56,14 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
         }
     }
     override val offlineDirectory get() = session.offlineDirectory
-    override val isAvailable get() = session.state == ManagedSession.State.OPEN
+    override val isAvailable get() = session.state == ManagedSession.State.OPEN && (transport?.canExecuteNew() ?: true)
     override val isWritable get() = isAvailable && compatibility.writable
 
     private fun request(action: String, path: String, extra: Map<String, JsonElement> = emptyMap()): JsonObject =
         session.io(JsonObject(mapOf("action" to JsonPrimitive(action), "path" to JsonPrimitive(path)) + extra))
 
     private fun <T> result(path: String, write: Boolean = false, block: () -> T): StoreResult<T> {
-        if (write && !compatibility.writable) return StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED))
+        if (write && (!isWritable || offline)) return StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED))
         if (!StorePathValidator.isValidRelativePath(path)) return StoreResult.Failure(StoreError(StoreErrorCode.INVALID_ID, path))
         return try { StoreResult.Success(block()) } catch (error: Exception) {
             val code = when ((error as? SupervisorFailure)?.code) {
@@ -89,17 +115,26 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
         return visit(descriptor.relativeDirectory) ?: StoreResult.Success(found)
     }
 
-    override fun <T : ManagedData<T, *>> list(descriptor: EditorDataDescriptor<T>): StoreResult<List<StoreResource>> =
-        when (val entries = walk(descriptor)) {
+    override fun <T : ManagedData<T, *>> list(descriptor: EditorDataDescriptor<T>): StoreResult<List<StoreResource>> {
+        if (offline && descriptor.readProduct != null) return StoreResult.Failure(StoreError(StoreErrorCode.UNSUPPORTED_FORMAT, detail = "商品一覧には型付きHost要求が必要です。"))
+        return when (val entries = walk(descriptor)) {
             is StoreResult.Failure -> entries
             is StoreResult.Success -> StoreResult.Success(entries.value.filter { !it.second && it.first.endsWith(".yml") }.mapNotNull {
                 val id = it.first.removePrefix(descriptor.relativeDirectory + "/").removeSuffix(".yml").replace('/', '.')
                 if (StorePathValidator.isValidId(id) && descriptor.isValidId(id)) StoreResource(id, it.first.substringAfterLast('/'), it.first) else null
             }.sortedBy { it.id })
         }
+    }
 
     override fun <T : ManagedData<T, *>> load(descriptor: EditorDataDescriptor<T>, id: String): StoreResult<T> {
         if (!StorePathValidator.isValidId(id) || !descriptor.isValidId(id)) return StoreResult.Failure(StoreError(StoreErrorCode.INVALID_ID, id))
+        (if (offline) descriptor.readProduct else null)?.let { convert ->
+            return when (val product = shopProducts?.load(id)) {
+                is StoreResult.Success -> StoreResult.Success(convert(product.value))
+                is StoreResult.Failure -> product
+                null -> StoreResult.Failure(StoreError(StoreErrorCode.STORE_UNAVAILABLE, id))
+            }
+        }
         return when (val text = readText(path(descriptor, id))) {
             is StoreResult.Failure -> text
             is StoreResult.Success -> result(path(descriptor, id)) {
@@ -112,6 +147,9 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
     }
 
     override fun <T : ManagedData<T, *>> save(descriptor: EditorDataDescriptor<T>, id: String, data: T): StoreResult<Unit> {
+        if (!isWritable) return StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED, id))
+        if (offline && data is MutableShopProductData) return shopProducts?.let { it.save(data, it.snapshot(id)) }
+            ?: StoreResult.Failure(StoreError(StoreErrorCode.STORE_UNAVAILABLE, id))
         return when (val text = serialize(descriptor, id, data)) {
             is StoreResult.Failure -> text
             is StoreResult.Success -> writeText(path(descriptor, id), text.value)
@@ -147,6 +185,7 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
     }
 
     override fun <T : ManagedData<T, *>> rename(descriptor: EditorDataDescriptor<T>, oldId: String, newName: String): StoreResult<Unit> {
+        if (offline && descriptor.readProduct != null) return typedOperationDenied()
         if (!StorePathValidator.isValidName(newName)) return StoreResult.Failure(StoreError(StoreErrorCode.INVALID_ID, newName))
         return when (val moved = relocate(descriptor, oldId, PublicId.join(PublicId.directoryOf(oldId), newName))) {
             is StoreResult.Failure -> moved
@@ -154,6 +193,7 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
         }
     }
     override fun <T : ManagedData<T, *>> move(descriptor: EditorDataDescriptor<T>, id: String, targetDirectory: String): StoreResult<String> {
+        if (offline && descriptor.readProduct != null) return typedOperationDenied()
         if (!StorePathValidator.isValidDirectory(targetDirectory)) return StoreResult.Failure(StoreError(StoreErrorCode.INVALID_ID, targetDirectory))
         return relocate(descriptor, id, PublicId.join(targetDirectory.split('.').filter { it.isNotEmpty() }, PublicId.nameOf(id)))
     }
@@ -174,19 +214,28 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
             request("move", path(descriptor, id), extra); targetId
         }
     }
+    private fun typedOperationDenied() = StoreResult.Failure(StoreError(StoreErrorCode.UNSUPPORTED_FORMAT,
+        detail = "商品操作には型付きHost要求を使用してください。"))
     override fun <T : ManagedData<T, *>> delete(descriptor: EditorDataDescriptor<T>, id: String): StoreResult<Unit> {
+        if (offline && descriptor.readProduct != null) return typedOperationDenied()
         if (!StorePathValidator.isValidId(id) || !descriptor.isValidId(id)) return StoreResult.Failure(StoreError(StoreErrorCode.INVALID_ID, id))
         return result(path(descriptor, id), true) { request("delete", path(descriptor, id)); Unit }
     }
     override fun <T : ManagedData<T, *>> createDirectory(descriptor: EditorDataDescriptor<T>, directory: String): StoreResult<Unit> = directoryOperation(descriptor, directory, "mkdir")
     override fun <T : ManagedData<T, *>> deleteDirectory(descriptor: EditorDataDescriptor<T>, directory: String): StoreResult<Unit> = directoryOperation(descriptor, directory, "delete-directory")
     private fun <T : ManagedData<T, *>> directoryOperation(descriptor: EditorDataDescriptor<T>, directory: String, action: String): StoreResult<Unit> {
+        if (offline && descriptor.readProduct != null) return typedOperationDenied()
         if (!StorePathValidator.isValidDirectory(directory, false)) return StoreResult.Failure(StoreError(StoreErrorCode.INVALID_ID, directory))
         val path = "${descriptor.relativeDirectory}/${PublicId.relativePathOf(directory)}"
         return result(path, true) { request(action, path); Unit }
     }
-    override fun <T : ManagedData<T, *>> listDirectories(descriptor: EditorDataDescriptor<T>): StoreResult<List<String>> = when (val entries = walk(descriptor)) {
-        is StoreResult.Failure -> entries
-        is StoreResult.Success -> StoreResult.Success(entries.value.filter { it.second }.map { it.first.removePrefix(descriptor.relativeDirectory + "/").replace('/', '.') })
+    override fun <T : ManagedData<T, *>> listDirectories(descriptor: EditorDataDescriptor<T>): StoreResult<List<String>> {
+        if (offline && descriptor.readProduct != null) return typedOperationDenied()
+        return when (val entries = walk(descriptor)) {
+            is StoreResult.Failure -> entries
+            is StoreResult.Success -> StoreResult.Success(entries.value.filter { it.second }.map {
+                it.first.removePrefix(descriptor.relativeDirectory + "/").replace('/', '.')
+            })
+        }
     }
 }

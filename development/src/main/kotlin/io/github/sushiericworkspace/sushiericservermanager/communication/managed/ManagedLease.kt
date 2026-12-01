@@ -68,11 +68,16 @@ class ManagedLease internal constructor(
     }
 
     /** RUNNINGかつ固定世代の正規lease-checkからwriterの識別を作ります。 */
-    @Synchronized fun connectionProfile(profile: ConnectionProfile): ManagedProfile {
+    @Synchronized fun connectionProfile(profile: ConnectionProfile, mode: ManagedMode = ManagedMode.RUNNING): ManagedProfile {
         check(source == Source.MANAGER || !connectionTaken) { "引継ぎsessionは一度だけ使用できます。" }
         val checked = checkLease()
-        check(checked["state"]?.jsonPrimitive?.content == "RUNNING" && checked["generationBound"]?.jsonPrimitive?.boolean == true)
-        val fixed = binding ?: buildJsonObject {
+        check(checked["state"]?.jsonPrimitive?.content in
+            (if (mode == ManagedMode.OFFLINE_PG) setOf("READY", "LEASED_STOPPED") else setOf("RUNNING")) &&
+            checked["generationBound"]?.jsonPrimitive?.boolean == true)
+        require(mode != ManagedMode.OFFLINE_PG || source == Source.MANAGER) { "停止中接続には保持中の貸出が必要です。" }
+        val fixed = if (mode == ManagedMode.OFFLINE_PG) buildJsonObject {
+            put("expectedGeneration", token.getValue("expectedGeneration")); put("sessionId", operationId())
+        } else binding ?: buildJsonObject {
             put("expectedGeneration", token.getValue("expectedGeneration")); put("runId", checked.getValue("runId"))
             put("nonce", checked.getValue("nonce")); put("sessionId", operationId())
         }
@@ -80,7 +85,7 @@ class ManagedLease internal constructor(
         val target = if (profile.ssh) ManagedTarget.Ssh(profile, owner, client)
             else ManagedTarget.Local(profile.root, profile.python, profile.cli)
         return ManagedProfile(target, instanceId, token.getValue("leaseId").jsonPrimitive.content,
-            token.getValue("epoch").jsonPrimitive.long, fixed)
+            token.getValue("epoch").jsonPrimitive.long, fixed, mode)
     }
 
     /** 引継ぎwriterが正常終了した後だけ接続権を終了します。貸出のreleaseではありません。 */

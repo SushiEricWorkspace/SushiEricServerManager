@@ -6,6 +6,21 @@ import sys
 import time
 
 
+def offline_timeout(command, payload):
+    """Pの全工程期限にbridge待機の5秒だけを加える。通常要求には適用しない。"""
+    from dev_server.registry import require
+    mode = payload.get("writerMode")
+    if mode is None: return None
+    require(mode == "offline-pg", "INVALID_INPUT", "未知のwriter modeです")
+    maximum = {"writer-open": 30 if payload.get("intent") == "lookup" else 120,
+               "writer-io": 60 if payload.get("request", {}).get("action") == "host-lookup" else 30,
+               "writer-check": 5, "writer-close": 60}.get(command)
+    seconds = payload.get("timeoutSeconds", maximum)
+    require(maximum is not None and type(seconds) is int and 0 < seconds <= maximum,
+            "INVALID_INPUT", "H期限が範囲外です")
+    return seconds + 5
+
+
 def execute(request, *, lease_check=None):
     cli = Path(request["cli"])
     sys.path.insert(0, str(cli.parent))

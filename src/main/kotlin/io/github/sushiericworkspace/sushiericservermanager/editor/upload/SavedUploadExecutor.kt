@@ -113,7 +113,7 @@ internal class SavedUploadExecutor(
 
     /** 保存済みの同一要求だけを実行と排他して照合します。商品はD3へ元ID・本文を再提示します。 */
     fun readback(operation: SavedUploadOperation): StoreResult<SavedUploadOperation> {
-        if (operation.target != target.documentSource || !target.sourceStore.isAvailable)
+        if (operation.target != target.documentSource)
             return failure(StoreErrorCode.STORE_UNAVAILABLE)
         val saved = when (val loaded = existingOperation(operation)) {
             is StoreResult.Success -> loaded.value
@@ -127,13 +127,20 @@ internal class SavedUploadExecutor(
                 is StoreResult.Success -> loaded.value
                 is StoreResult.Failure -> return loaded
             }
+            val originals = saved.steps.filter { it.state in setOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN) && it.productRequest != null }
+            originals.forEach { step -> target.sourceStore.prepareProductReconcile(requireNotNull(step.productRequest), step.productBinding) }
+            if (!target.sourceStore.isAvailable && originals.none { step ->
+                target.sourceStore.canReconcileProduct(requireNotNull(step.productRequest), step.productBinding)
+            }) return failure(StoreErrorCode.STORE_UNAVAILABLE)
             for (index in current.steps.indices) {
                 val step = current.steps[index]
                 if (step.state !in setOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN)) continue
+                if (!target.sourceStore.isAvailable && (step.productRequest == null ||
+                    !target.sourceStore.canReconcileProduct(step.productRequest, step.productBinding))) continue
                 val reconciled = step.productRequest?.let { request ->
                     target.sourceStore.shopProducts?.upload(request, reconcile = true, binding = step.productBinding)
                 }
-                val result = if (if (step.productRequest != null) reconciled is StoreResult.Success && productReadable(step) else matchesAfter(step))
+                val result = if (if (step.productRequest != null) reconciled is StoreResult.Success && (confirmedOriginal(step) || productReadable(step)) else matchesAfter(step))
                     confirm(current, index, owner)
                 else if (reconciled is StoreResult.Failure && reconciled.error.code == StoreErrorCode.CONFLICT)
                     update(current, index, SavedUploadState.FAILED, owner, reconciled.error.detail)
@@ -204,12 +211,13 @@ internal class SavedUploadExecutor(
             val input = operation.inputs.firstOrNull { it.key == key }
             val reflectsSaved = finalForKey && input != null && old.saved == input.saved &&
                 old.savedDeleted == input.deleted && old.savedRaw == input.raw && old.savedPending == input.pending
-            val baseline = if (step.productRequest != null) when (val loaded = read(key)) {
+            val originalConfirmed = confirmedOriginal(step)
+            val baseline = if (originalConfirmed) old.baseline else if (step.productRequest != null) when (val loaded = read(key)) {
                 is StoreResult.Success -> loaded.value
                 is StoreResult.Failure -> return loaded
             } else if (step.destination != null && key == step.key) null else step.after
             old.copy(baseline = baseline,
-                baselineKnown = true,
+                baselineKnown = !originalConfirmed,
                 reflectedSavedHash = if (reflectsSaved) savedUploadFingerprint(key, old.saved, old.savedDeleted, old.savedRaw)
                     else null,
                 savedPending = if (reflectsSaved) null else old.savedPending,
@@ -256,6 +264,10 @@ internal class SavedUploadExecutor(
             is StoreResult.Success -> StoreResult.Success(access.encodeDocument(loaded.value.apply { this.id = id }))
             is StoreResult.Failure -> if (loaded.error.code == StoreErrorCode.FILE_NOT_FOUND) StoreResult.Success(null) else loaded
         }
+
+    private fun confirmedOriginal(step: SavedUploadStep): Boolean = step.productRequest?.let {
+        target.sourceStore.shopProducts?.confirmedOriginal(it, step.productBinding)
+    } == true
 
     private fun productReadable(step: SavedUploadStep): Boolean =
         listOfNotNull(step.key, step.destination).all { read(it) is StoreResult.Success }

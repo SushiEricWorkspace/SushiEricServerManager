@@ -24,7 +24,7 @@ internal class SshSupervisorClient internal constructor(private val process: Pro
         val bytes = buildJsonObject { put("command", command); put("payload", payload); put("operationId", operationId) }
             .toString().toByteArray(Charsets.UTF_8)
         if (bytes.size > CliSupervisorClient.IPC_LIMIT) throw SupervisorFailure("MESSAGE_TOO_LARGE", rejectedBeforeEffect = true)
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(offlineTimeout(command, payload)?.plus(15)?.toLong() ?: timeoutSeconds)
         try {
             val received = reader.submit<ByteArray> {
                 val size = input.readInt()

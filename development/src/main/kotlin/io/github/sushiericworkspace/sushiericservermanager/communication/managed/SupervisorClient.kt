@@ -14,10 +14,11 @@ class CliSupervisorClient(private val root: Path, private val python: Path, priv
             put("version", 1); put("command", command); put("operationId", operationId); put("payload", payload); put("dryRun", false)
         }.toString().toByteArray(Charsets.UTF_8)
         if (envelope.size > IPC_LIMIT) throw SupervisorFailure("MESSAGE_TOO_LARGE", rejectedBeforeEffect = true)
-        val timeout = when (command) { "prepare", "reset", "restore" -> 600; "start", "stop" -> 180; else -> 15 }
+        val offline = offlineTimeout(command, payload)
+        val timeout = offline?.plus(5) ?: when (command) { "prepare", "reset", "restore" -> 600; "start", "stop" -> 180; else -> 15 }
         val arguments = listOf(cli.toString(), command, "--root", root.toString(),
             "--operation-id", operationId, "--payload-stdin", "--timeout-seconds", timeout.toString())
-        return invokePython(python, arguments, payload, operationId, timeout + 5)
+        return invokePython(python, arguments, payload, operationId, offline?.plus(15) ?: (timeout + 5))
     }
     companion object { const val IPC_LIMIT = 65_536 }
 }
@@ -77,7 +78,7 @@ sealed interface ManagedTarget {
 
 /** 接続時だけ保持する貸出入力。SSH profileや設定JSONへ混ぜません。 */
 data class ManagedProfile(val target: ManagedTarget, val instanceId: String, val leaseId: String, val epoch: Long,
-                          val fixedBinding: JsonObject? = null) {
+                          val fixedBinding: JsonObject? = null, val mode: ManagedMode = ManagedMode.RUNNING) {
     constructor(root: Path, python: Path, cli: Path, instanceId: String, leaseId: String, epoch: Long,
                 fixedBinding: JsonObject? = null) : this(ManagedTarget.Local(root, python, cli), instanceId, leaseId, epoch, fixedBinding)
     internal val localTarget get() = when (val active = target) {
@@ -86,6 +87,10 @@ data class ManagedProfile(val target: ManagedTarget, val instanceId: String, val
     }
     /** ローカル接続専用。SSH対象では使用できません。 */
     val root: Path get() = localTarget.root
+    internal fun freshClient(): SupervisorClient = when (val active = target) {
+        is ManagedTarget.Local -> CliSupervisorClient(this)
+        is ManagedTarget.Ssh -> SshSupervisorClient(active.profile)
+    }
     internal fun client(): SupervisorClient = when (val active = target) {
         is ManagedTarget.Local -> CliSupervisorClient(this)
         is ManagedTarget.Ssh -> active.client

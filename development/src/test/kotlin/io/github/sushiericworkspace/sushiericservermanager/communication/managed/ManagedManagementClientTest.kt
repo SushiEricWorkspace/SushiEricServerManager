@@ -103,6 +103,57 @@ class ManagedManagementClientTest {
         }
     }
 
+    @Test fun `RUNNINGの正式v2contextを監督database経路だけで透過する`() {
+        val storage = createTempDirectory("managed-v2-context-")
+        Peer().use { peer ->
+            try {
+                val fixture = ManagedSessionTest.Fixture(storage, peer.port)
+                val nonce = java.util.UUID.randomUUID().toString()
+                val received = CountDownLatch(1)
+                val vector = Json.parseToJsonElement(requireNotNull(javaClass.getResourceAsStream("/managed/postgres-port-run-saved.json"))
+                    .use { it.readBytes() }.decodeToString()).jsonObject
+                val supervisor = SupervisorClient { command, payload, operation ->
+                    if (command != "writer-io") fixture.request(command, payload, operation)
+                    else {
+                        assertEquals(nonce, operation)
+                        assertFalse(payload.containsKey("writerMode"))
+                        val request = payload.getValue("request").jsonObject
+                        assertEquals("database", request["action"]?.jsonPrimitive?.content)
+                        val message = request.getValue("message").jsonObject
+                        assertEquals(JsonPrimitive(2), message["storageContractVersion"])
+                        assertEquals("database_context_request", message["type"]?.jsonPrimitive?.content)
+                        buildJsonObject {
+                            put("responseAvailable", true)
+                            put("apiResponse", buildJsonObject {
+                                put("storageContractVersion", 2); put("type", "database_context"); put("success", true); put("nonce", nonce)
+                                put("binding", buildJsonObject {
+                                    put("storageContractVersion", 2)
+                                    put("worldUuid", vector.getValue("binding").jsonObject.getValue("worldUuid"))
+                                    put("runId", java.util.UUID.randomUUID().toString()); put("database", vector.getValue("binding"))
+                                })
+                            })
+                        }
+                    }
+                }
+                val session = ManagedSession.open(fixture.profile, storage, supervisor)
+                val client = ServerManagementClient()
+                client.addMessageListener {
+                    if (it is ServerManagementResponse.DatabaseContext && it.nonce == nonce) {
+                        assertTrue(it.success)
+                        assertEquals(vector.getValue("binding").jsonObject.getValue("worldUuid").jsonPrimitive.content,
+                            requireNotNull(it.binding).database.worldUuid)
+                        received.countDown()
+                    }
+                }
+                assertTrue(client.connect(ManagedManagementTransport(session)))
+                assertTrue(client.send(ServerManagementRequest.DatabaseContextRequest(nonce)))
+                assertTrue(received.await(3, TimeUnit.SECONDS))
+                assertTrue(peer.received.isEmpty())
+                session.close { client.disconnect() }
+            } finally { storage.toFile().deleteRecursively() }
+        }
+    }
+
     private class Peer(private val delayMillis: Long = 0) : AutoCloseable {
         private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
         val port = server.localPort

@@ -60,16 +60,10 @@ internal class PostgresHostTransport(
                 return HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.REJECTED,
                     code = "HOST_REJECTED")
             }
-            require(result.status == if (edit) PostgresWriterStatus.SAVED else PostgresWriterStatus.READ)
-            val hash = requireNotNull(result.runSha256)
-            val nextRevision = requireNotNull(result.stateRevision)
-            require(hash.matches(Regex("[0-9a-f]{64}")) && nextRevision >= revision)
-            if (!edit) require(hash == runSha256 && nextRevision == revision)
-            else require(nextRevision > revision)
-            runSha256 = hash
-            revision = nextRevision
-            return HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.SUCCESS,
-                result = if (edit) HostAdapterResult.Edited(emptyList()) else requireNotNull(result.result))
+            val response = PostgresHostValidation.result(result, request, requireNotNull(session), runSha256, revision)
+            runSha256 = requireNotNull(result.runSha256)
+            revision = requireNotNull(result.stateRevision)
+            return response
         } catch (failure: Exception) {
             failed = true
             try { close() } catch (closing: Exception) { failure.addSuppressed(closing) }
@@ -108,11 +102,7 @@ internal class PostgresHostTransport(
                 else -> 3
             }
             require(exit == expectedExit)
-            return if (response.outcome == PostgresOfflineLookupOutcome.COMPLETE)
-                HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.SUCCESS,
-                    result = HostAdapterResult.Edited(response.transactionIds))
-            else HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.UNKNOWN,
-                code = response.outcome.name)
+            return PostgresHostValidation.lookup(response, request)
         } finally {
             try { lookup.close() } finally {
                 errors.shutdownNow()

@@ -39,9 +39,9 @@ class ManagerSshBridge:
         return connections[instance]
 
     @staticmethod
-    def result(connection, command, payload, operation):
+    def result(connection, command, payload, operation, *, timeout=40):
         from dev_server.registry import RegistryError
-        response = connection.request(command, payload, operation_id=operation, timeout=40)
+        response = connection.request(command, payload, operation_id=operation, timeout=timeout)
         if not response["ok"]:
             error = response["error"]
             raise RegistryError(error["code"], "SSH操作を確認してください", rejected_before_effect=error.get("rejectedBeforeEffect") is True)
@@ -69,22 +69,36 @@ class ManagerSshBridge:
             for connection in self.controls.values(): self.result(connection, "close", {}, uuid.uuid4().hex)
             return {"closed": True}
         instance = payload["instanceId"]
+        wait = self.private_bridge.offline_timeout(command, payload) or 40
+        offline = payload.get("writerMode") == "offline-pg"
         if command == "writer-open":
+            lookup = offline and payload.get("intent") == "lookup"
+            if lookup and instance in self.writers:
+                previous = self.writers.pop(instance)
+                if not previous.closed: previous._unknown()
+                self.bindings.pop(instance, None)
             require(instance not in self.bindings, "WRITER_PENDING", "既存writerを保全してください")
-            names = TOKEN_FIELDS | {"sessionId", "runId", "nonce"}
+            names = TOKEN_FIELDS | {"sessionId"} | ({"writerMode", "storageContractVersion"} if offline else {"runId", "nonce"})
             binding = {name: payload[name] for name in names}
             self.bindings[instance] = binding
-            return self.result(self.connection(instance, writer=True), "open", dict(binding, owner=payload["owner"]), operation)
-        if command in {"writer-io", "writer-close"} or command.startswith("monitor-"):
+            opening = dict(binding, owner=payload["owner"])
+            if offline:
+                opening.update({key: payload[key] for key in ("intent", "originalOperationId", "timeoutSeconds") if key in payload})
+            return self.result(self.connection(instance, writer=True), "open", opening, operation, timeout=wait)
+        if command in {"writer-io", "writer-check", "writer-close"} or command.startswith("monitor-"):
             require(instance in self.bindings, "NOT_CONNECTED", "同じwriter接続が必要です")
-            if command in {"writer-io", "writer-close"}:
+            if command in {"writer-io", "writer-check", "writer-close"}:
                 require(all(payload.get(k) == v for k, v in self.bindings[instance].items()), "STALE_RUN", "固定writerが一致しません")
             connection = self.writers[instance]
-            if command == "writer-io": return self.result(connection, "io", {"request": payload["request"]}, operation)
+            extra = {"timeoutSeconds": payload["timeoutSeconds"]} if offline and "timeoutSeconds" in payload else {}
+            if command == "writer-check":
+                if "originalOperationId" in payload: extra["originalOperationId"] = payload["originalOperationId"]
+                return self.result(connection, "check", extra, operation, timeout=wait)
+            if command == "writer-io": return self.result(connection, "io", dict(extra, request=payload["request"]), operation, timeout=wait)
             if command == "writer-close":
                 require(payload.get("drained") is True and payload.get("disconnected") is True,
                         "WRITER_PENDING", "queueと監視Closeを確認してください")
-                result = self.result(connection, "close", {}, operation)
+                result = self.result(connection, "close", extra, operation, timeout=wait)
                 require(result.get("closed") is True, "WRITER_PENDING", "終了が未確認です")
                 del self.bindings[instance]
                 del self.writers[instance]
