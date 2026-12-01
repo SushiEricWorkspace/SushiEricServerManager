@@ -210,21 +210,142 @@ class ManagedOfflineReadbackTest {
         assertTrue(f.peer.calls.all { it.second.getValue("request").jsonObject["action"] == JsonPrimitive("list") })
     }
 
-    private fun withFixture(test: (Fixture) -> Unit) {
-        val root = createTempDirectory("managed-offline-readback-")
-        val fixture = Fixture(root)
-        try { test(fixture) } finally { fixture.service.closeIo(); root.toFile().deleteRecursively() }
+    @Test fun `共有SSH clientのattach後も貸出journalとtickと元要求再照合を継続する`() = withFixture(sharedSsh = true) { f ->
+        f.peer.failEdit = false
+        assertIs<StoreResult.Success<Unit>>(f.shop.upload(f.request, binding = f.peer.binding))
+        repeat(2) {
+            f.store.prepareProductReconcile(f.request, f.peer.binding)
+            requireNotNull(f.lease).tick()
+            assertEquals(ManagedLease.State.ACTIVE, f.lease.state)
+            assertTrue(f.store.canReconcileProduct(f.request, f.peer.binding))
+            assertIs<StoreResult.Success<Unit>>(f.shop.upload(f.request, reconcile = true, binding = f.peer.binding))
+        }
+        assertEquals(0, f.freshClients)
+        val process = f.processes.single()
+        assertTrue(process.isAlive)
+        assertEquals(2, process.commands.count { it == "renew" })
+        assertEquals(2, process.commands.count { it == "journal" })
+        assertEquals(2, process.commands.count { it == "finish" })
+        f.session.close {}
+        assertFalse(process.binding)
+        assertTrue(process.isAlive, "共有controlはwriter-closeで終了しない")
+        requireNotNull(f.lease).tick()
     }
 
-    private class Fixture(root: Path) {
+    @Test fun `bootstrapとcheckの通信失敗は能力を閉じ元metadataと未送信pendingを保全する`() {
+        for (action in listOf("list", "writer-check"))
+            for (error in listOf(java.io.EOFException("切断"), SupervisorFailure("RESULT_UNKNOWN"), IllegalStateException("終了済みclient")))
+                withFixture { f ->
+                    f.peer.failEdit = false
+                    assertIs<StoreResult.Success<Unit>>(f.shop.upload(f.request, binding = f.peer.binding))
+                    val original = f.session.workspace.resolve("host-original.json").readBytes()
+                    f.peer.failureAction = action
+                    f.peer.failure = error
+                    if (action == "list") assertIs<StoreResult.Failure>(f.store.list(EditorDataDescriptors.shop))
+                    else assertFails { requireNotNull(f.session.offline).checkOriginal(f.request) }
+                    assertFalse(f.store.isWritable)
+                    assertFalse(f.store.canReconcileProduct(f.request, f.peer.binding))
+                    assertEquals("UNKNOWN", requireNotNull(f.session.offline).resourceState)
+                    val count = f.peer.calls.size
+                    assertIs<StoreResult.Failure>(f.shop.upload(f.request.copy(requestId = UUID.randomUUID().toString()), binding = f.peer.binding))
+                    assertFails { f.shop.prepareUpload(f.request.action as HostAdapterAction.Edit) }
+                    assertEquals(count, f.peer.calls.size)
+                    assertContentEquals(original, f.session.workspace.resolve("host-original.json").readBytes())
+                    assertFalse(f.session.workspace.resolve("shop-pending.json").exists())
+                    f.peer.failureAction = null
+                    f.store.prepareProductReconcile(f.request, f.peer.binding)
+                    assertTrue(f.store.canReconcileProduct(f.request, f.peer.binding))
+                    assertFalse(f.store.isWritable)
+                    assertIs<StoreResult.Success<Unit>>(f.shop.upload(f.request, reconcile = true, binding = f.peer.binding))
+                }
+    }
+
+    @Test fun `bootstrap切断後に初回の未送信要求をpendingや元metadataとして作らない`() = withFixture { f ->
+        f.peer.failureAction = "list"
+        f.peer.failure = java.io.EOFException("切断")
+        assertIs<StoreResult.Failure>(f.store.list(EditorDataDescriptors.shop))
+        assertFalse(f.store.isWritable)
+        val count = f.peer.calls.size
+        assertIs<StoreResult.Failure>(f.shop.upload(f.request, binding = f.peer.binding))
+        assertFalse(f.session.workspace.resolve("shop-pending.json").exists())
+        assertFalse(f.session.workspace.resolve("host-original.json").exists())
+        assertEquals(count, f.peer.calls.size)
+    }
+
+    @Test fun `bootstrapの既知の作用前拒否では接続と元要求照合能力を維持する`() = withFixture { f ->
+        f.peer.failEdit = false
+        assertIs<StoreResult.Success<Unit>>(f.shop.upload(f.request, binding = f.peer.binding))
+        f.peer.failureAction = "list"
+        f.peer.failure = SupervisorFailure("PATH_DENIED", rejectedBeforeEffect = true)
+        assertIs<StoreResult.Failure>(f.store.list(EditorDataDescriptors.shop))
+        assertTrue(f.store.isWritable)
+        assertTrue(f.store.canReconcileProduct(f.request, f.peer.binding))
+        assertFalse(f.session.workspace.resolve("shop-pending.json").exists())
+    }
+
+    @Test fun `lookup後のH CLOSEDでもwriter-closeでbindingを解放し所有fresh clientを終了する`() {
+        for (outcome in listOf(PostgresOfflineLookupOutcome.COMPLETE, PostgresOfflineLookupOutcome.NOT_FOUND)) withFixture { f ->
+            f.peer.failEdit = false
+            assertIs<StoreResult.Success<Unit>>(f.shop.upload(f.request, binding = f.peer.binding))
+            f.session.holdUnknown()
+            f.reconnectWithSsh = true
+            f.peer.outcome = outcome
+            f.store.prepareProductReconcile(f.request, f.peer.binding)
+            val process = f.processes.single()
+            f.shop.upload(f.request, reconcile = true, binding = f.peer.binding)
+            assertEquals("CLOSED", requireNotNull(f.session.offline).resourceState)
+            f.session.close {}
+            assertEquals(1, f.peer.calls.count { it.first == "writer-close" })
+            assertFalse(process.binding)
+            assertEquals(1, process.commands.count { it == "finish-client" })
+            assertFalse(process.isAlive)
+            f.session.close {}
+            assertEquals(1, f.peer.calls.count { it.first == "writer-close" })
+            assertTrue(f.session.workspace.resolve("host-original.json").isFile)
+        }
+    }
+
+    private fun withFixture(sharedSsh: Boolean = false, test: (Fixture) -> Unit) {
+        val root = createTempDirectory("managed-offline-readback-")
+        val fixture = Fixture(root, sharedSsh)
+        try { test(fixture) } finally {
+            try { fixture.service.closeIo() } finally {
+                fixture.lease?.abort()
+                fixture.processes.forEach { it.outputStream.close(); check(it.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) }
+                root.toFile().deleteRecursively()
+            }
+        }
+    }
+
+    private class Fixture(root: Path, sharedSsh: Boolean) {
         val peer = FakeP()
         val profile = ManagedProfile(ManagedTarget.Local(root.resolve("supervisor"), root.resolve("python"), root.resolve("cli")),
             "persistent-01", "private-test-lease", 1, buildJsonObject {
                 put("expectedGeneration", peer.binding.generation); put("sessionId", peer.session)
             }, ManagedMode.OFFLINE_PG)
+        val processes = mutableListOf<BridgeProcess>()
+        private fun sshClient(): SupervisorClient = SshSupervisorClient(BridgeProcess(peer).also { processes += it })
+        private val client = if (sharedSsh) sshClient() else peer
+        val lease = if (sharedSsh) ManagedLease(ManagedLease.Source.MANAGER, "test-owner", client,
+            buildJsonObject {
+                put("instanceId", profile.instanceId); put("leaseId", profile.leaseId); put("epoch", profile.epoch)
+                put("expectedGeneration", peer.binding.generation)
+            }, System.currentTimeMillis() / 1000.0 + 3600, null,
+            journal = { command, payload, operation, result ->
+                client.request(if (result == null) "journal" else "finish", buildJsonObject {
+                    put("operation", command); put("payload", payload)
+                }, operation)
+            }) else null
         var active = true
-        val session = ManagedSession.open(profile, root, peer, admissionGuard = { check(active) })
-        val store = ManagedEditorDataStore(session, ManagerCompatibility.Compatible("1.0.0"), reconnect = { peer })
+        val session = ManagedSession.open(profile, root, client, admissionGuard = { check(active); lease?.ensureActive() }).also {
+            lease?.watchFailure(it::holdUnknown)
+        }
+        var reconnectWithSsh = sharedSsh
+        var freshClients = 0
+        val store = ManagedEditorDataStore(session, ManagerCompatibility.Compatible("1.0.0"), reconnect = {
+            freshClients++
+            if (reconnectWithSsh) sshClient() else peer
+        })
         val shop = requireNotNull(store.shopProducts)
         val service = EditorDataService(store, root.resolve("autosave").toFile(),
             documentDirectory = root.resolve("documents").toFile(), localDirectory = root.resolve("local").toFile())
@@ -266,12 +387,69 @@ class ManagedOfflineReadbackTest {
         }
     }
 
+    /** 実SshSupervisorClientのframe・reader/sender・終了待機を動かす合成broker。OS processは生成しません。 */
+    private class BridgeProcess(private val peer: FakeP) : Process() {
+        val commands = java.util.concurrent.CopyOnWriteArrayList<String>()
+        var binding = false
+            private set
+        private val ended = java.util.concurrent.CountDownLatch(1)
+        private val input = java.io.PipedInputStream(131072)
+        private val response = java.io.DataOutputStream(java.io.PipedOutputStream(input))
+        private val output = object : java.io.ByteArrayOutputStream() {
+            override fun flush() {
+                if (size() == 0) return
+                val reader = java.io.DataInputStream(java.io.ByteArrayInputStream(toByteArray()))
+                val body = ByteArray(reader.readInt()).also { reader.readFully(it) }
+                reset()
+                val request = Json.parseToJsonElement(body.decodeToString()).jsonObject
+                val command = request.getValue("command").jsonPrimitive.content
+                val operation = request.getValue("operationId").jsonPrimitive.content
+                val payload = request.getValue("payload").jsonObject
+                commands += command
+                val result = try {
+                    val value = when (command) {
+                        "journal", "finish" -> buildJsonObject { put("recorded", true) }
+                        "renew" -> buildJsonObject {
+                            put("instanceId", "persistent-01"); put("expiresAt", System.currentTimeMillis() / 1000.0 + 3600)
+                        }
+                        "finish-client" -> { check(!binding); buildJsonObject { put("closed", true) } }
+                        else -> peer.request(command, payload, operation).also {
+                            if (command == "writer-open") binding = true
+                            if (command == "writer-close") binding = false
+                        }
+                    }
+                    buildJsonObject { put("ok", true); put("operationId", operation); put("result", value) }
+                } catch (error: Exception) {
+                    buildJsonObject {
+                        put("ok", false); put("operationId", operation)
+                        putJsonObject("error") {
+                            put("code", (error as? SupervisorFailure)?.code ?: "RESULT_UNKNOWN")
+                            put("rejectedBeforeEffect", (error as? SupervisorFailure)?.rejectedBeforeEffect == true)
+                        }
+                    }
+                }.toString().encodeToByteArray()
+                response.writeInt(result.size); response.write(result); response.flush()
+            }
+            override fun close() { response.close(); ended.countDown() }
+        }
+        override fun getInputStream(): java.io.InputStream = input
+        override fun getOutputStream(): java.io.OutputStream = output
+        override fun getErrorStream(): java.io.InputStream = java.io.ByteArrayInputStream(byteArrayOf())
+        override fun waitFor(): Int { ended.await(); return 0 }
+        override fun waitFor(timeout: Long, unit: java.util.concurrent.TimeUnit) = ended.await(timeout, unit)
+        override fun exitValue(): Int { check(!isAlive); return 0 }
+        override fun isAlive(): Boolean = ended.count > 0
+        override fun destroy() = output.close()
+    }
+
     private class FakeP : SupervisorClient {
         val session = UUID.randomUUID().toString()
         private val vector = Json.parseToJsonElement(requireNotNull(javaClass.getResourceAsStream("/managed/postgres-port-run-saved.json"))
             .use { it.readBytes() }.decodeToString()).jsonObject
         val binding = Json.decodeFromString<PostgresRunBinding>(vector.getValue("binding").toString())
         val calls = mutableListOf<Pair<String, JsonObject>>()
+        var failureAction: String? = null
+        var failure: Exception? = null
         var onClose: (() -> Unit)? = null
         var listFailurePath: String? = null
         var oversizeRead = false
@@ -285,6 +463,9 @@ class ManagedOfflineReadbackTest {
 
         override fun request(command: String, payload: JsonObject, operationId: String): JsonObject {
             calls += command to payload
+            if (command == failureAction || command == "writer-io" &&
+                payload["request"]?.jsonObject?.get("action")?.jsonPrimitive?.content == failureAction)
+                throw requireNotNull(failure)
             assertEquals("offline-pg", payload["writerMode"]?.jsonPrimitive?.content)
             assertEquals(JsonPrimitive(2), payload["storageContractVersion"])
             assertFalse(payload.containsKey("runId") || payload.containsKey("nonce"))

@@ -14,9 +14,14 @@ internal class SshSupervisorClient internal constructor(private val process: Pro
     private val reader = Executors.newSingleThreadExecutor { Thread(it, "managed-ssh-response").apply { isDaemon = true } }
     private val sender = Executors.newSingleThreadExecutor { Thread(it, "managed-ssh-request").apply { isDaemon = true } }
     @Volatile private var unavailable = false
+    internal val isAvailable: Boolean get() = !unavailable
 
     constructor(profile: ConnectionProfile) : this(start(profile)) {
-        request("configure", profile.configuration, operationId())
+        try { request("configure", profile.configuration, operationId()) } catch (error: Exception) {
+            abandon()
+            try { finish() } catch (closing: Exception) { error.addSuppressed(closing) }
+            throw error
+        }
     }
 
     @Synchronized override fun request(command: String, payload: JsonObject, operationId: String): JsonObject {
@@ -57,13 +62,18 @@ internal class SshSupervisorClient internal constructor(private val process: Pro
 
     /** writerのない候補・貸出用仲介だけを終了します。貸出の返却とは別操作です。 */
     @Synchronized fun finish() {
-        if (unavailable) return
+        val abandoned = unavailable
         try {
-            request("finish-client", buildJsonObject {}, operationId())
+            if (!abandoned) request("finish-client", buildJsonObject {}, operationId())
             output.close()
-            check(process.waitFor(45, TimeUnit.SECONDS) && process.exitValue() == 0) { "SSH仲介の正常終了が未確認です。" }
+            check(process.waitFor(45, TimeUnit.SECONDS) && (abandoned || process.exitValue() == 0)) {
+                "SSH仲介の終了が未確認です。"
+            }
             unavailable = true
             reader.shutdown(); sender.shutdown()
+            check(reader.awaitTermination(5, TimeUnit.SECONDS) && sender.awaitTermination(5, TimeUnit.SECONDS)) {
+                "SSH仲介workerの終了が未確認です。"
+            }
         } catch (error: Exception) { abandon(); throw error }
     }
 

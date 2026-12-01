@@ -29,6 +29,8 @@ internal class ManagedOfflineSession(
     @Volatile var access = "edit"
         private set
     @Volatile private var connected = false
+    private var ownsClient = (profile.target as? ManagedTarget.Ssh)?.let { it.client !== client } == true
+    private var writerClosed = false
     private var runSha256 = ""
     private var revision = 0L
     @Volatile private var unresolved = false
@@ -36,7 +38,10 @@ internal class ManagedOfflineSession(
     @Volatile private var complete: HostAdapterRequest? = null
     val sessionId get() = token.getValue("sessionId").jsonPrimitive.content
 
-    fun disconnected() { connected = false }
+    fun disconnected() {
+        connected = false
+        if (resourceState != "CLOSED") resourceState = "UNKNOWN"
+    }
 
     fun canExecuteNew(): Boolean = connected && access == "edit" && resourceState == "OPEN" && !unresolved && active()
     private fun active() = try { guard(); true } catch (_: Exception) { false }
@@ -96,7 +101,7 @@ internal class ManagedOfflineSession(
         val allowed = when (action) {
             "read" -> path in setOf("manager-compat.json", "config.yml") || directories.any {
                 path.startsWith("$it/") && path.endsWith(".yml") &&
-                    io.github.sushiericworkspace.sushiericservermanager.editor.store.StorePathValidator.isValidId(
+                    StorePathValidator.isValidId(
                         path.removePrefix("$it/").removeSuffix(".yml").replace('/', '.'))
             }
             "list" -> path.isEmpty() || directories.any { path == it || path.startsWith("$it/") } ||
@@ -105,7 +110,7 @@ internal class ManagedOfflineSession(
             "server-read" -> path == "config/SushiEricServerMod/manager-compat.json"
             else -> false
         }
-        require(allowed && (path.isEmpty() || io.github.sushiericworkspace.sushiericservermanager.editor.store.StorePathValidator.isValidRelativePath(path)))
+        require(allowed && (path.isEmpty() || StorePathValidator.isValidRelativePath(path)))
         return rpc("writer-io", buildJsonObject { put("request", request) })
     }
 
@@ -177,9 +182,14 @@ internal class ManagedOfflineSession(
     @Synchronized fun attachLookup(request: HostAdapterRequest, fresh: () -> SupervisorClient) {
         require(matches(request))
         guard()
-        (client as? SshSupervisorClient)?.abandon()
-        client = fresh()
+        val reusable = (client as? SshSupervisorClient)?.isAvailable ?: connected
+        if (!reusable) {
+            finishClient()
+            client = fresh()
+            ownsClient = client is SshSupervisorClient
+        }
         connected = false
+        writerClosed = false
         val result = rpc("writer-open", JsonObject(identity() + mapOf(
             "intent" to JsonPrimitive("lookup"), "originalOperationId" to JsonPrimitive(request.requestId))))
         require(result["originalOperationId"]?.jsonPrimitive?.content == request.requestId)
@@ -229,13 +239,32 @@ internal class ManagedOfflineSession(
     }
 
     @Synchronized fun close() {
-        if (resourceState == "CLOSED") return
-        resourceState = "CLOSING"
-        try {
-            val result = rpc("writer-close", buildJsonObject { put("drained", true); put("disconnected", true) })
-            resourceState = result.getValue("resourceState").jsonPrimitive.content
-            check(result["closed"] == JsonPrimitive(true) && resourceState == "CLOSED")
-        } catch (error: Exception) { resourceState = "UNKNOWN"; throw error }
+        if (!writerClosed) {
+            if (resourceState != "CLOSED") resourceState = "CLOSING"
+            try {
+                val result = rpc("writer-close", buildJsonObject { put("drained", true); put("disconnected", true) })
+                check(result["closed"] == JsonPrimitive(true) && result["resourceState"] == JsonPrimitive("CLOSED"))
+                resourceState = "CLOSED"
+                writerClosed = true
+            } catch (error: Exception) {
+                disconnected()
+                try { finishClient() } catch (closing: Exception) { error.addSuppressed(closing) }
+                throw error
+            }
+        }
+        connected = false
+        finishClient()
+    }
+
+    /** 接続公開前の失敗でも、自身が生成した仲介は終了を確認します。元要求の記録は削除しません。 */
+    fun failedOpen() { disconnected(); finishClient() }
+
+    private fun finishClient() {
+        if (!ownsClient) return
+        val ssh = client as? SshSupervisorClient
+        if (!writerClosed) ssh?.abandon()
+        ssh?.finish()
+        ownsClient = false
     }
 
     private fun rpc(command: String, extra: JsonObject, id: String = operationId()): JsonObject {
@@ -247,7 +276,10 @@ internal class ManagedOfflineSession(
         }
         if (envelope.toString().encodeToByteArray().size > CliSupervisorClient.IPC_LIMIT)
             throw SupervisorFailure("MESSAGE_TOO_LARGE", rejectedBeforeEffect = true)
-        return client.request(command, payload, id)
+        return try { client.request(command, payload, id) } catch (error: Exception) {
+            if (error !is SupervisorFailure || !error.rejectedBeforeEffect) disconnected()
+            throw error
+        }
     }
 
     private fun persist(value: JsonObject) {

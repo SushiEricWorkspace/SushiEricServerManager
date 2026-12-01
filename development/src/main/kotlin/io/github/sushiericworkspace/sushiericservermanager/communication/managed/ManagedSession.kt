@@ -119,9 +119,15 @@ class ManagedSession private constructor(
                 val workspace = storage.resolve("managed").resolve(hash).toFile()
                 check(workspace.mkdirs()) { "既存session領域は再利用しません。" }
                 val session = ManagedSession(profile, client, binding, workspace, 0, admissionGuard, onUnknown)
-                val offline = ManagedOfflineSession(profile, binding, workspace, client, admissionGuard)
+                val offlineClient = if (profile.target is ManagedTarget.Ssh && profile.target.client === client)
+                    profile.freshClient() else client
+                val offline = ManagedOfflineSession(profile, binding, workspace, offlineClient, admissionGuard)
                 session.offline = offline
-                try { offline.open() } catch (error: Exception) { session.holdUnknown(); throw error }
+                try { offline.open() } catch (error: Exception) {
+                    session.holdUnknown()
+                    try { offline.failedOpen() } catch (closing: Exception) { error.addSuppressed(closing) }
+                    throw error
+                }
                 return session
             }
             val status = client.request("status", buildJsonObject { put("instanceId", profile.instanceId) }, operationId())
