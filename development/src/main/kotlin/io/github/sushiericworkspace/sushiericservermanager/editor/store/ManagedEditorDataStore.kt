@@ -89,6 +89,10 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
         fun entries() = request("list", relativePath).getValue("entries").jsonArray.map {
             val entry = it.jsonObject
             StorePathEntry(entry.getValue("name").jsonPrimitive.content, entry.getValue("isDirectory").jsonPrimitive.boolean)
+        }.filter { entry ->
+            if (!offline || relativePath != "shop_data" && !relativePath.startsWith("shop_data/")) true
+            else if (entry.isDirectory) StorePathValidator.isValidName(entry.name)
+            else entry.name.endsWith(".yml") && StorePathValidator.isValidName(entry.name.removeSuffix(".yml"))
         }
         return if (relativePath.isNotEmpty()) result(relativePath) { entries() }
         else try { StoreResult.Success(entries()) } catch (error: Exception) {
@@ -116,7 +120,6 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
     }
 
     override fun <T : ManagedData<T, *>> list(descriptor: EditorDataDescriptor<T>): StoreResult<List<StoreResource>> {
-        if (offline && descriptor.readProduct != null) return StoreResult.Failure(StoreError(StoreErrorCode.UNSUPPORTED_FORMAT, detail = "商品一覧には型付きHost要求が必要です。"))
         return when (val entries = walk(descriptor)) {
             is StoreResult.Failure -> entries
             is StoreResult.Success -> StoreResult.Success(entries.value.filter { !it.second && it.first.endsWith(".yml") }.mapNotNull {
@@ -230,7 +233,6 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
         return result(path, true) { request(action, path); Unit }
     }
     override fun <T : ManagedData<T, *>> listDirectories(descriptor: EditorDataDescriptor<T>): StoreResult<List<String>> {
-        if (offline && descriptor.readProduct != null) return typedOperationDenied()
         return when (val entries = walk(descriptor)) {
             is StoreResult.Failure -> entries
             is StoreResult.Success -> StoreResult.Success(entries.value.filter { it.second }.map {

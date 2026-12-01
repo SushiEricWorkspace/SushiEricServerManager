@@ -3,6 +3,7 @@ package io.github.sushiericworkspace.sushiericservermanager.communication.manage
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.*
 import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunBinding
 import io.github.sushiericworkspace.sushiericservermanager.communication.database.PostgresHostValidation
+import io.github.sushiericworkspace.sushiericservermanager.editor.store.StorePathValidator
 import kotlinx.serialization.json.*
 import kotlinx.serialization.decodeFromString
 import java.io.File
@@ -98,7 +99,9 @@ internal class ManagedOfflineSession(
                     io.github.sushiericworkspace.sushiericservermanager.editor.store.StorePathValidator.isValidId(
                         path.removePrefix("$it/").removeSuffix(".yml").replace('/', '.'))
             }
-            "list" -> path.isEmpty() || directories.any { path == it || path.startsWith("$it/") }
+            "list" -> path.isEmpty() || directories.any { path == it || path.startsWith("$it/") } ||
+                path == "shop_data" || path.startsWith("shop_data/") &&
+                path.removePrefix("shop_data/").split('/').all(StorePathValidator::isValidName)
             "server-read" -> path == "config/SushiEricServerMod/manager-compat.json"
             else -> false
         }

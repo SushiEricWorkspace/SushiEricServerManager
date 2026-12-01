@@ -112,7 +112,7 @@ class ManagedOfflineReadbackTest {
 
     @Test fun `停止中bootstrapの保護pathと汎用更新および監視queueはPへ送らない`() = withFixture { f ->
         f.peer.calls.clear()
-        for ((action, path) in listOf("read" to "shop_data/fixture/apple.yml", "list" to "shop_data", "read" to "shop_history/file",
+        for ((action, path) in listOf("read" to "shop_data/fixture/apple.yml", "list" to "shop_history", "read" to "shop_history/file",
             "read" to "player_data/file", "server-read" to "usercache.json", "write" to "config.yml", "delete" to "config.yml")) {
             assertFails { f.session.io(buildJsonObject { put("action", action); put("path", path) }) }
         }
@@ -152,6 +152,62 @@ class ManagedOfflineReadbackTest {
         assertTrue(f.store.isWritable)
         f.peer.oversizeRead = false
         assertIs<StoreResult.Success<HostProductRead>>(f.shop.load("fixture.apple"))
+    }
+
+    @Test fun `shop一覧をPのlistから走査し内容は型付きH Readだけで取得する`() = withFixture { f ->
+        f.peer.calls.clear()
+        val resources = assertIs<StoreResult.Success<List<StoreResource>>>(f.store.list(EditorDataDescriptors.shop)).value
+        assertEquals(listOf("fixture.apple", "fixture.nested.pear"), resources.map { it.id })
+        assertEquals(listOf("shop_data", "shop_data/fixture", "shop_data/fixture/nested"),
+            f.peer.calls.map { it.second.getValue("request").jsonObject.getValue("path").jsonPrimitive.content })
+        val directories = assertIs<StoreResult.Success<List<String>>>(f.store.listDirectories(EditorDataDescriptors.shop)).value
+        assertEquals(listOf("fixture", "fixture.nested"), directories)
+        val entries = assertIs<StoreResult.Success<List<StorePathEntry>>>(f.store.listPath("shop_data/fixture")).value
+        assertEquals(listOf(StorePathEntry("apple.yml", false), StorePathEntry("nested", true)), entries)
+        resources.forEach { resource ->
+            assertEquals(resource.id, assertIs<StoreResult.Success<io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.mutable.MutableShopProductData>>(
+                f.store.load(EditorDataDescriptors.shop, resource.id)).value.id)
+        }
+        val requests = f.peer.calls.map { it.second.getValue("request").jsonObject }
+        assertEquals(2, requests.count { it["action"] == JsonPrimitive("host") && it["kind"] == JsonPrimitive("read") })
+        assertTrue(requests.all { it["action"]?.jsonPrimitive?.content in setOf("list", "host") })
+        assertFalse(f.peer.calls.any { it.first.startsWith("monitor-") })
+    }
+
+    @Test fun `lookup UNKNOWN CLOSEDのshop一覧とFS内容取得や更新はPへ送らない`() {
+        for (state in listOf("lookup", "unknown", "closed")) withFixture { f ->
+            f.pending(state)
+            f.peer.calls.clear()
+            assertIs<StoreResult.Failure>(f.store.list(EditorDataDescriptors.shop))
+            assertIs<StoreResult.Failure>(f.store.listDirectories(EditorDataDescriptors.shop))
+            assertIs<StoreResult.Failure>(f.store.listPath("shop_data/fixture"))
+            assertIs<StoreResult.Failure>(f.store.readText("shop_data/fixture/apple.yml"))
+            assertIs<StoreResult.Failure>(f.store.writeText("shop_data/fixture/apple.yml", "forbidden"))
+            assertTrue(f.peer.calls.isEmpty(), state)
+        }
+    }
+
+    @Test fun `CLOSINGと無効なshop pathからlistを送らずFS内容取得や更新も許さない`() = withFixture { f ->
+        f.peer.calls.clear()
+        for (path in listOf("shop_data/fixture.nested", "shop_data//fixture", "shop_data/fixture/..", "shop_data/../config", "shop_database"))
+            assertFails { f.session.io(buildJsonObject { put("action", "list"); put("path", path) }) }
+        assertIs<StoreResult.Failure>(f.store.readText("shop_data/fixture/apple.yml"))
+        assertIs<StoreResult.Failure>(f.store.writeText("shop_data/fixture/apple.yml", "forbidden"))
+        assertTrue(f.peer.calls.isEmpty())
+        f.peer.onClose = {
+            val count = f.peer.calls.size
+            assertIs<StoreResult.Failure>(f.store.list(EditorDataDescriptors.shop))
+            assertIs<StoreResult.Failure>(f.store.listDirectories(EditorDataDescriptors.shop))
+            assertEquals(count, f.peer.calls.size)
+        }
+        f.session.close {}
+    }
+
+    @Test fun `shop子directoryのlist失敗を部分一覧の成功にしない`() = withFixture { f ->
+        f.peer.listFailurePath = "shop_data/fixture/nested"
+        f.peer.calls.clear()
+        assertIs<StoreResult.Failure>(f.store.list(EditorDataDescriptors.shop))
+        assertTrue(f.peer.calls.all { it.second.getValue("request").jsonObject["action"] == JsonPrimitive("list") })
     }
 
     private fun withFixture(test: (Fixture) -> Unit) {
@@ -216,6 +272,8 @@ class ManagedOfflineReadbackTest {
             .use { it.readBytes() }.decodeToString()).jsonObject
         val binding = Json.decodeFromString<PostgresRunBinding>(vector.getValue("binding").toString())
         val calls = mutableListOf<Pair<String, JsonObject>>()
+        var onClose: (() -> Unit)? = null
+        var listFailurePath: String? = null
         var oversizeRead = false
         var failEdit = true
         var outcome = PostgresOfflineLookupOutcome.COMPLETE
@@ -247,9 +305,25 @@ class ManagedOfflineReadbackTest {
                             sessionUuid = session, runSha256 = run, stateRevision = revision)))
                     }
                 }
-                "writer-close" -> { resource = "CLOSED"; buildJsonObject { put("closed", true); put("resourceState", resource) } }
+                "writer-close" -> { onClose?.invoke(); resource = "CLOSED"; buildJsonObject { put("closed", true); put("resourceState", resource) } }
                 "writer-io" -> {
                     val message = payload.getValue("request").jsonObject
+                    if (message["action"] == JsonPrimitive("list")) {
+                        val path = message.getValue("path").jsonPrimitive.content
+                        if (path == listFailurePath) throw SupervisorFailure("PATH_DENIED", rejectedBeforeEffect = true)
+                        val entries = when (path) {
+                            "shop_data" -> listOf("fixture" to true, "root.yml" to false, "hidden.json" to false, ".." to true)
+                            "shop_data/fixture" -> listOf("apple.yml" to false, "nested" to true, "invalid.part.yml" to false,
+                                "readme.txt" to false, "../outside" to true, "." to true)
+                            "shop_data/fixture/nested" -> listOf("pear.yml" to false)
+                            else -> error("承認されたshop_data以外へlistしました: $path")
+                        }
+                        return buildJsonObject {
+                            putJsonArray("entries") {
+                                entries.forEach { (name, directory) -> add(buildJsonObject { put("name", name); put("isDirectory", directory) }) }
+                            }
+                        }
+                    }
                     val request = HostAdapterCodec.decodeRequest(message.getValue("requestJson").jsonPrimitive.content.encodeToByteArray())
                     if (message["action"]?.jsonPrimitive?.content == "host-lookup") {
                         val response = PostgresOfflineLookupResponse(outcome, request.requestId,
@@ -271,7 +345,7 @@ class ManagedOfflineReadbackTest {
                         buildJsonObject { addBody(this, "hostResponse", PostgresWriterCodec.encodeResponse(PostgresWriterResponse(
                             status = if (edit) PostgresWriterStatus.SAVED else PostgresWriterStatus.READ, sessionUuid = session,
                             requestId = request.requestId, runSha256 = run, stateRevision = revision,
-                            result = if (edit) null else HostAdapterResult.Products(listOf(product))))) }
+                            result = if (edit) null else HostAdapterResult.Products(listOf(product.copy(id = (request.action as HostAdapterAction.Products).ids.single())))))) }
                     }
                 }
                 else -> error("監視・FS・汎用APIへ迂回しました: $command")
