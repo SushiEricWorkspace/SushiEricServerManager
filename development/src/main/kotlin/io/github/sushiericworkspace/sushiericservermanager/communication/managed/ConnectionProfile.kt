@@ -41,6 +41,17 @@ class ConnectionProfile private constructor(val file: Path, val json: JsonObject
     }
 
     internal fun client(): SupervisorClient = supervisor
+    /** 選択されたprivate完了記録から元TOKENだけを取得し、lease-checkや更新は行いません。 */
+    internal fun lookupProfile(record: Path, owner: String): ManagedProfile {
+        require(record.toAbsolutePath().normalize().parent == file.parent.parent.resolve("manager-operations").normalize() && record.fileName.toString().endsWith(".json"))
+        require(owner.matches(Regex("[a-z0-9][a-z0-9-]{0,127}")))
+        val token = bridge("lookup-token", buildJsonObject { put("recordId", record.fileName.toString().removeSuffix(".json")) })
+            .getValue("token").jsonObject
+        val target = if (ssh) ManagedTarget.Ssh(this, owner, client()) else ManagedTarget.Local(root, python, cli)
+        return ManagedProfile(target, token.getValue("instanceId").jsonPrimitive.content,
+            token.getValue("leaseId").jsonPrimitive.content, token.getValue("epoch").jsonPrimitive.long,
+            buildJsonObject { put("expectedGeneration", token.getValue("expectedGeneration")) }, ManagedMode.OFFLINE_PG)
+    }
     internal fun closeUnused() { (supervisor as? SshSupervisorClient)?.finish() }
 
     companion object {

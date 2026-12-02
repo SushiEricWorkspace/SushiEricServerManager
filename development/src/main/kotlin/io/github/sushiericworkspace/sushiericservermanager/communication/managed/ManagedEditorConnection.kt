@@ -11,15 +11,32 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.store.ManagedE
 import io.github.sushiericworkspace.sushiericservermanager.update.ManagerCompatibility
 import io.github.sushiericworkspace.sushiericservermanager.update.evaluateManagerCompatibility
 import kotlinx.serialization.json.*
+import io.github.sushiericworkspace.sushiericservermanager.editor.service.hasOriginalProductBackup
 
 /** 登録・互換性・監視socketを固定した管理編集接続です。 */
-class ManagedEditorConnection(private val profile: ManagedProfile, private val lease: ManagedLease? = null) : EditorConnection {
+class ManagedEditorConnection(private val profile: ManagedProfile, private val lease: ManagedLease? = null,
+    private val lookupBackup: ManagedLookupBackup? = null,
+    private val lookupClient: () -> SupervisorClient = { profile.freshClient() }) : EditorConnection {
     private var session: ManagedSession? = null
     override val contextName = "管理：${profile.target.description} / ${profile.instanceId}" + (lease?.let { " / " + it.responsibility } ?: "")
     override var compatibility: ManagerCompatibility = ManagerCompatibility.Unchecked
         private set
 
     override fun open(): EditorDataService {
+        lookupBackup?.let { backup ->
+            require(backup.documents.isDirectory && backup.local.isDirectory)
+            val active = ManagedSession.restoreLookup(profile, backup.original, lookupClient)
+            session = active
+            val store = ManagedEditorDataStore(active, compatibility)
+            try {
+                require(hasOriginalProductBackup(backup.documents, store)) { "元要求に対応する保存元・宛先の文書バックアップがありません。" }
+            } catch (error: Exception) {
+                try { active.close {} } catch (closing: Exception) { error.addSuppressed(closing) }
+                throw error
+            }
+            return EditorDataService(store, active.autoSaveDirectory, documentDirectory = backup.documents,
+                localDirectory = backup.local, legacyAutoSaveRoots = emptyList())
+        }
         val active = ManagedSession.open(profile, FilePath.dataDirectory().toPath(), admissionGuard = { lease?.ensureActive() }, onUnknown = { lease?.holdUnknown() })
         session = active
         lease?.watchFailure { active.holdUnknown() }
@@ -50,6 +67,8 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
     override fun abort() { session?.holdUnknown(); lease?.abort() }
 }
 
+/** 元保存元/宛先の共通文書領域とローカル保存先をそのまま使う、明示選択された照合入力です。 */
+data class ManagedLookupBackup(val original: File, val documents: File, val local: File)
 
 /** 既知apphome直下の管理退避だけを候補元にし、別rootへのリンクはたどりません。 */
 internal fun legacyManagedBackupRoots(appHome: File): List<File> {

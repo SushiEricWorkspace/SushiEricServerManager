@@ -23,6 +23,35 @@ spec.loader.exec_module(bridge)
 
 
 class BridgeTests(unittest.TestCase):
+    def test_lookup_token_uses_selected_private_record_without_lease_check_or_mutation(self):
+        self.request('journal', 'saved-stop', operation='stop', payload=self.token)
+        self.request('finish', 'saved-stop', result={'generation': 'generation-01'})
+        path = self.directory / 'manager-operations/saved-stop.json'
+        before = path.read_bytes()
+        with patch('dev_server.connection_profiles.local_request') as rpc:
+            result = self.request('lookup-token', recordId='saved-stop')
+            self.assertEqual(self.token, result['token'])
+            rpc.assert_not_called()
+        self.assertEqual(before, path.read_bytes())
+        record = json.loads(before)
+        record['profileHash'] = 'a' * 64
+        self.store._write(path, record, replace=True)
+        with self.assertRaises(RegistryError): self.request('lookup-token', recordId='saved-stop')
+
+    def test_lookup_token_rejects_unknown_and_wrong_record_and_uses_prepared_generation(self):
+        self.request('journal', 'prepared', operation='prepare', payload=dict(self.token, expectedGeneration=None))
+        path = self.directory / 'manager-operations/prepared.json'
+        with self.assertRaises(RegistryError): self.request('lookup-token', recordId='prepared')
+        self.request('finish', 'prepared', result={'generation': 'generation-02'})
+        self.assertEqual(dict(self.token, expectedGeneration='generation-02'), self.request('lookup-token', recordId='prepared')['token'])
+        before = path.read_bytes()
+        for change in ({'profileId': 'other'}, {'operationId': 'other'}, {'command': 'acquire'}, {'state': 'UNKNOWN'}):
+            record = dict(json.loads(before), **change)
+            self.store._write(path, record, replace=True)
+            with self.assertRaises(RegistryError): self.request('lookup-token', recordId='prepared')
+        path.write_bytes(before)
+        with self.assertRaises(RegistryError): self.request('lookup-token', recordId='../prepared')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="manager-196-", dir="/private/tmp" if sys.platform == "darwin" else None)
         self.addCleanup(self.temp.cleanup)

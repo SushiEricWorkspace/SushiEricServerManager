@@ -18,7 +18,7 @@ import java.security.MessageDigest
 /** 単一Hの固定contextと元要求bytes。資源終了と保存結果を分離し、照合から編集権限を戻しません。 */
 internal class ManagedOfflineSession(
     private val profile: ManagedProfile, private val token: JsonObject, private val workspace: File,
-    private var client: SupervisorClient, private val guard: () -> Unit
+    private var client: SupervisorClient, private val guard: () -> Unit, val lookupOnly: Boolean = false
 ) {
     lateinit var context: JsonObject
         private set
@@ -43,7 +43,7 @@ internal class ManagedOfflineSession(
         if (resourceState != "CLOSED") resourceState = "UNKNOWN"
     }
 
-    fun canExecuteNew(): Boolean = connected && access == "edit" && resourceState == "OPEN" && !unresolved && active()
+    fun canExecuteNew(): Boolean = !lookupOnly && connected && access == "edit" && resourceState == "OPEN" && !unresolved && active()
     private fun active() = try { guard(); true } catch (_: Exception) { false }
 
     private fun identity(): JsonObject = when (val target = profile.target) {
@@ -58,6 +58,7 @@ internal class ManagedOfflineSession(
     }
 
     fun open() {
+        check(!lookupOnly)
         guard()
         val response = rpc("writer-open", JsonObject(identity() + ("intent" to JsonPrimitive("edit"))))
         acceptContext(response.getValue("context").jsonObject, "edit")
@@ -77,6 +78,7 @@ internal class ManagedOfflineSession(
             value["generation"] == token["expectedGeneration"] && value["sessionId"] == token["sessionId"] &&
             value["access"]?.jsonPrimitive?.content == expectedAccess)
         val binding = Json.decodeFromString<PostgresRunBinding>(value.getValue("binding").toString())
+        original?.let { require(value["binding"] == it["binding"]) }
         require(binding.generation == token.getValue("expectedGeneration").jsonPrimitive.content)
         listOf(binding.deploymentUuid, binding.databaseUuid, binding.worldUuid, binding.generation, sessionId).forEach {
             require(java.util.UUID.fromString(it).toString() == it)
@@ -168,7 +170,7 @@ internal class ManagedOfflineSession(
         val saved = original ?: workspace.resolve("host-original.json").takeIf { it.isFile }?.let {
             Json.parseToJsonElement(it.readText(Charsets.UTF_8)).jsonObject.also { value -> original = value }
         }
-        saved != null && saved["sessionId"] == token["sessionId"] && saved["binding"] == context["binding"] &&
+        saved != null && saved["sessionId"] == token["sessionId"] && saved["binding"] == Json.encodeToJsonElement(databaseBinding) &&
             saved["requestBodySha256"]?.jsonPrimitive?.content == sha256(saved.getValue("requestJson").jsonPrimitive.content.encodeToByteArray()) &&
             PostgresOfflineLookupCodec.decodeRequest(saved.getValue("requestJson").jsonPrimitive.content.encodeToByteArray()) == request &&
             saved["requestSha256"]?.jsonPrimitive?.content == PostgresOfflineLookupCodec.requestHash(request)
@@ -177,6 +179,27 @@ internal class ManagedOfflineSession(
     fun canReconcileOriginal(request: HostAdapterRequest): Boolean = matches(request) && connected && active() &&
         resourceState != "CLOSING" && (resourceState != "CLOSED" || access == "lookup")
     fun confirmed(request: HostAdapterRequest): Boolean = complete == request && matches(request)
+
+    /** 保存metadataを編集用openへ通さず、限定P要求で元sessionとbindingを検証します。 */
+    fun restore(saved: JsonObject) {
+        check(lookupOnly)
+        original = saved
+        databaseBinding = Json.decodeFromString<PostgresRunBinding>(saved.getValue("binding").toString())
+        access = "lookup"
+        val request = PostgresOfflineLookupCodec.decodeRequest(saved.getValue("requestJson").jsonPrimitive.content.encodeToByteArray())
+        require(matches(request))
+        if (profile.target is ManagedTarget.Ssh) {
+            attachLookup(request) { client }
+            checkOriginal(request)
+        } else {
+            val result = rpc("writer-check", buildJsonObject { put("originalOperationId", request.requestId) })
+            val value = result.getValue("context").jsonObject
+            val oldAccess = value.getValue("access").jsonPrimitive.content
+            require(oldAccess in setOf("edit", "lookup"))
+            acceptContext(value, oldAccess)
+            attachLookup(request) { client }
+        }
+    }
 
     /** 明示の元保存照合からだけ呼びます。切断後は新しいSupervisor接続でlookup attachし、Hを生成しません。 */
     @Synchronized fun attachLookup(request: HostAdapterRequest, fresh: () -> SupervisorClient) {

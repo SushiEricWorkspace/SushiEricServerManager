@@ -49,6 +49,13 @@ class FakeConnection:
 
 
 class SshBridgeTests(unittest.TestCase):
+    def test_selected_lookup_token_does_not_lease_check_or_open_control(self):
+        token = {name: self.binding[name] for name in ('instanceId', 'leaseId', 'epoch', 'expectedGeneration')}
+        self.manager.execute('journal', {'operation': 'stop', 'payload': token}, 'lookup-stop')
+        self.manager.execute('finish', {'result': {}}, 'lookup-stop')
+        self.assertEqual(token, self.manager.execute('lookup-token', {'recordId': 'lookup-stop'}, 'restore')['token'])
+        self.assertEqual([], FakeConnection.created)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="manager-197-", dir="/private/tmp" if sys.platform == "darwin" else None)
         self.addCleanup(self.temp.cleanup)

@@ -11,6 +11,9 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.*
 
 class SshManagedSessionTest {
+    @Test fun `新しいSSH brokerはlease-checkなしで元sessionをopen check lookup closeする`() = withProfiles { one, _, storage ->
+        io.github.sushiericworkspace.sushiericservermanager.editor.upload.ManagedOfflineReadbackTest().restoredSsh(one, storage)
+    }
     @Test fun `二ホスト二枠の同一公開IDとcache領域を分離し外部ManagerのPIDを送らない`() = withProfiles { one, two, storage ->
         val fixture = ManagedSessionTest.Fixture(storage)
         val targets = listOf(ManagedTarget.Ssh(one, "test-owner", fixture), ManagedTarget.Ssh(two, "test-owner", fixture))

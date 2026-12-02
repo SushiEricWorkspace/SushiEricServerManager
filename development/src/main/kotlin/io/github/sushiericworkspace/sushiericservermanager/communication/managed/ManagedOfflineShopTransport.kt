@@ -21,5 +21,8 @@ class ManagedOfflineShopTransport(private val session: ManagedSession,
     fun confirmed(request: HostAdapterRequest) = offline.confirmed(request)
     /** 元IDの保持応答・資源状態を確認するだけで、編集の再送は行いません。 */
     fun checkOriginal(request: HostAdapterRequest) = offline.checkOriginal(request)
-    fun attachLookup(request: HostAdapterRequest) = offline.attachLookup(request, reconnect)
+    fun attachLookup(request: HostAdapterRequest) {
+        if (offline.lookupOnly && offline.canReconcileOriginal(request)) return
+        offline.attachLookup(request, reconnect)
+    }
 }
