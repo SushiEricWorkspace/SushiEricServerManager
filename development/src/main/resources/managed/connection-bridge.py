@@ -179,6 +179,7 @@ def main():
     except Exception as error:
         response = {"ok": False, "operationId": operation,
                     "error": {"code": getattr(error, "code", "RESULT_UNKNOWN")}}
+        if getattr(error, "rejected_before_effect", False): response["error"]["rejectedBeforeEffect"] = True
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(response, ensure_ascii=False, allow_nan=False))
 

@@ -23,7 +23,9 @@ class CliSupervisorClient(private val root: Path, private val python: Path, priv
     companion object { const val IPC_LIMIT = 65_536 }
 }
 
-internal fun invokePython(python: Path, arguments: List<String>, payload: JsonObject, operation: String, timeoutSeconds: Int = 20): JsonObject {
+internal fun invokePython(python: Path, arguments: List<String>, payload: JsonObject, operation: String,
+                          timeoutSeconds: Int = 20, privateRead: Boolean = false): JsonObject {
+    require(!privateRead || payload["command"] == JsonPrimitive("lookup-token"))
     val text = payload.toString().toByteArray(Charsets.UTF_8)
     if (text.size > CliSupervisorClient.IPC_LIMIT) throw SupervisorFailure("MESSAGE_TOO_LARGE", rejectedBeforeEffect = true)
     val process = try {
@@ -51,6 +53,26 @@ internal fun invokePython(python: Path, arguments: List<String>, payload: JsonOb
     } catch (error: Exception) {
         // 期限切れでsupervisorの変更をkill・別ID再送しません。
         throw SupervisorFailure("RESULT_UNKNOWN")
+    } finally {
+        if (privateRead) finishPrivateReader(process, input, output)
+    }
+}
+
+/** Pへ送信しない読取子だけを回収し、pipeを使用するworkerの完了まで確認します。 */
+private fun finishPrivateReader(process: Process, input: CompletableFuture<Void>, output: CompletableFuture<ByteArray>) {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+    try {
+        val handle = process.toHandle()
+        if (handle.isAlive) handle.destroy()
+        if (!process.waitFor(2, TimeUnit.SECONDS)) {
+            handle.destroyForcibly()
+            check(process.waitFor((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS))
+        }
+        CompletableFuture.allOf(input, output).handle { _, _ -> Unit }
+            .get((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
+    } catch (error: Exception) {
+        throw SupervisorFailure("READER_TERMINATION_UNCONFIRMED",
+            IllegalStateException("読取子processの終了が未確認です（pid=${process.pid()}）。", error), rejectedBeforeEffect = true)
     }
 }
 

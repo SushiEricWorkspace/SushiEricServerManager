@@ -13,6 +13,26 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.*
 
 class SshManagedSessionTest {
+    @Test fun `lookupProfileのローカル拒否も元codeと作用前flagを保持する`() = withProfiles { profile, _, _ ->
+        val client = profile.client() as SshSupervisorClient
+        val token = buildJsonObject {
+            put("instanceId", "instance-01"); put("leaseId", "private-lease"); put("epoch", 1); put("expectedGeneration", "generation-01")
+        }
+        client.request("journal", buildJsonObject { put("operation", "stop"); put("payload", token) }, "local-rejected")
+        client.request("finish", buildJsonObject { put("result", buildJsonObject {}) }, "local-rejected")
+        val record = profile.file.parent.parent.resolve("manager-operations/local-rejected.json")
+        val original = Files.readAllBytes(record)
+        val saved = Json.parseToJsonElement(original.decodeToString()).jsonObject
+        Files.writeString(record, JsonObject(saved + ("profileHash" to JsonPrimitive("a".repeat(64)))).toString())
+        val rejected = assertFailsWith<SupervisorFailure> { profile.lookupProfile(record, "test-owner") }
+        assertEquals("PROFILE_CHANGED", rejected.code)
+        assertTrue(rejected.rejectedBeforeEffect)
+        assertTrue(client.isAvailable)
+        Files.write(record, original)
+        assertEquals("private-lease", profile.lookupProfile(record, "test-owner").leaseId)
+        assertContentEquals(original, Files.readAllBytes(record))
+    }
+
     @Test fun `新しいSSH brokerはlease-checkなしで元sessionをopen check lookup closeする`() = withProfiles { one, _, storage ->
         ManagedOfflineReadbackTest().restoredSsh(one, storage)
     }

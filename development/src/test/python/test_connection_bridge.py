@@ -1,5 +1,6 @@
 """使い捨てprivate記録と合成lease-checkによるManager bridgeの契約試験。"""
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,25 @@ spec.loader.exec_module(bridge)
 
 
 class BridgeTests(unittest.TestCase):
+    def test_local_main_preserves_only_proven_pre_effect_flag(self):
+        self.request('journal', 'main-rejected', operation='stop', payload=self.token)
+        self.request('finish', 'main-rejected', result={})
+        path = self.directory / 'manager-operations/main-rejected.json'
+        record = json.loads(path.read_bytes())
+        record['profileHash'] = 'a' * 64
+        self.store._write(path, record, replace=True)
+        for command, code, rejected in [('lookup-token', 'PROFILE_CHANGED', True), ('unsupported', 'INVALID_INPUT', False)]:
+            request = dict(command=command, operationId='local-main', cli=self.profile['cli'], directory=str(self.directory),
+                           profileId=self.profile['profileId'], expectedProfile=self.profile, recordId='main-rejected')
+            data = io.BytesIO()
+            with io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()), encoding='utf-8') as source, \
+                    io.TextIOWrapper(data, encoding='utf-8') as target:
+                with patch('sys.stdin', source), patch('sys.stdout', target): bridge.main()
+                target.flush()
+                error = json.loads(data.getvalue())['error']
+                self.assertEqual(code, error['code'])
+                self.assertEqual(rejected, error.get('rejectedBeforeEffect', False))
+
     def test_lookup_token_uses_selected_private_record_without_lease_check_or_mutation(self):
         self.request('journal', 'saved-stop', operation='stop', payload=self.token)
         self.request('finish', 'saved-stop', result={'generation': 'generation-01'})

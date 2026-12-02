@@ -36,7 +36,8 @@ class ConnectionProfile private constructor(val file: Path, val json: JsonObject
         val script = Files.createTempFile("manager-profile-", ".py")
         return try {
             Files.write(script, resource)
-            invokePython(if (ssh) tools!!.python else python, listOf(script.toString()), input, operation)
+            invokePython(if (ssh) tools!!.python else python, listOf(script.toString()), input, operation,
+                privateRead = command == "lookup-token")
         } finally { Files.deleteIfExists(script) }
     }
 
