@@ -29,7 +29,7 @@ class ManagedConnectionService(val profile: ConnectionProfile, private val clien
         }
 
     /** 選んだ枠へ明示接続します。保持貸出を再利用し、正常切断済みの引継ぎは同じ貸出へ再発行します。 */
-    fun connect(instance: String, handoff: JsonObject?): ManagedLease {
+    fun connect(instance: String, handoff: JsonObject?, mode: ManagedMode = ManagedMode.RUNNING): ManagedLease {
         check(!uncertain)
         lease?.let { current ->
             if (current.state != ManagedLease.State.DETACHED) {
@@ -51,6 +51,7 @@ class ManagedConnectionService(val profile: ConnectionProfile, private val clien
             lease = null
             handoffId = null
         }
+        require(mode == ManagedMode.RUNNING) { "停止中PG編集にはManagerが保持する貸出を選択してください。" }
         require(handoff != null) { "起動側でManagerへの引継ぎを発行してください。" }
         val selected = handoffs().single { it["handoffId"] == handoff["handoffId"] && it["instanceId"]?.jsonPrimitive?.content == instance }
         return claim(selected.getValue("handoffId").jsonPrimitive.content, selected.getValue("owner").jsonPrimitive.content, "manager")

@@ -14,6 +14,9 @@ class ManagedSession private constructor(
     private val binding: JsonObject, val workspace: File, val endpointPort: Int,
     private val admissionGuard: () -> Unit, private val onUnknown: () -> Unit
 ) {
+    @Volatile internal var compatibilityWritable = false
+    internal var offline: ManagedOfflineSession? = null
+        private set
     enum class State { OPEN, CLOSING, CLOSED, UNKNOWN }
     private val lock = ReentrantLock()
     private val admission = Any()
@@ -26,12 +29,12 @@ class ManagedSession private constructor(
     val cacheDirectory: File = workspace.resolve("cache")
 
     /** immutable識別で要求します。送信後の結果不明ではwriter終了証明を出しません。 */
-    fun io(request: JsonObject): JsonObject = performIo(request, accepted = false)
+    fun io(request: JsonObject): JsonObject = offline?.bootstrap(request) ?: performIo(request, accepted = false)
 
     /** 受理済みAPIはCLOSINGでも実行します。executorの破棄をdrain完了と扱いません。 */
     fun enqueueIo(request: JsonObject, executor: Executor, result: (JsonObject) -> Unit, failure: (Exception) -> Unit): Boolean =
         synchronized(admission) {
-            if (state != State.OPEN) return@synchronized false
+            if (offline != null || state != State.OPEN) return@synchronized false
             try { admissionGuard() } catch (_: Exception) { holdUnknown(); return@synchronized false }
             queued++
             try {
@@ -59,10 +62,17 @@ class ManagedSession private constructor(
     }
 
     /** 接続・キューの終了を証明できないとき、以後の受付と自動解除を禁止します。 */
-    fun holdUnknown() { if (state != State.UNKNOWN && state != State.CLOSED) { state = State.UNKNOWN; onUnknown() } }
+    fun holdUnknown() { if (state != State.UNKNOWN && state != State.CLOSED) { state = State.UNKNOWN; offline?.disconnected(); if (offline == null) onUnknown() } }
 
     /** 受付を閉じて実行中I/Oを待ち、read-only socketを終了してから登録を閉じます。 */
     fun close(disconnect: () -> Unit) {
+        offline?.let { active ->
+            lock.withLock {
+                try { active.close(); state = State.CLOSED }
+                catch (error: Exception) { holdUnknown(); throw error }
+            }
+            return
+        }
         synchronized(admission) {
             if (state == State.CLOSED) return
             check(state == State.OPEN) { "結果不明のwriterは自動解除できません。" }
@@ -88,7 +98,7 @@ class ManagedSession private constructor(
 
     /** SSH仲介の監視だけを要求します。閉鎖中のpeer Closeも同じ接続へ固定します。 */
     internal fun monitor(command: String, payload: JsonObject): JsonObject {
-        check(ssh && state in setOf(State.OPEN, State.CLOSING))
+        check(offline == null && ssh && state in setOf(State.OPEN, State.CLOSING))
         try { return client.request(command, JsonObject(payload + ("instanceId" to JsonPrimitive(profile.instanceId))), operationId()) }
         catch (error: Exception) { holdUnknown(); throw error }
     }
@@ -97,6 +107,29 @@ class ManagedSession private constructor(
         /** 照合済みRUNNINGに参加します。固定された引継ぎ識別を再生成・世代追従しません。 */
         fun open(profile: ManagedProfile, storage: Path, client: SupervisorClient = profile.client(),
                  admissionGuard: () -> Unit = {}, onUnknown: () -> Unit = {}): ManagedSession {
+            if (profile.mode == ManagedMode.OFFLINE_PG) {
+                admissionGuard()
+                val binding = buildJsonObject {
+                    put("instanceId", profile.instanceId); put("leaseId", profile.leaseId); put("epoch", profile.epoch)
+                    put("expectedGeneration", requireNotNull(profile.fixedBinding).getValue("expectedGeneration"))
+                    put("writerMode", "offline-pg"); put("storageContractVersion", 2)
+                    put("sessionId", profile.fixedBinding["sessionId"] ?: JsonPrimitive(operationId()))
+                }
+                val hash = sha256((profile.target.identity + "\u0000" + binding.filterKeys { it != "leaseId" }).encodeToByteArray())
+                val workspace = storage.resolve("managed").resolve(hash).toFile()
+                check(workspace.mkdirs()) { "既存session領域は再利用しません。" }
+                val session = ManagedSession(profile, client, binding, workspace, 0, admissionGuard, onUnknown)
+                val offlineClient = if (profile.target is ManagedTarget.Ssh && profile.target.client === client)
+                    profile.freshClient() else client
+                val offline = ManagedOfflineSession(profile, binding, workspace, offlineClient, admissionGuard)
+                session.offline = offline
+                try { offline.open() } catch (error: Exception) {
+                    session.holdUnknown()
+                    try { offline.failedOpen() } catch (closing: Exception) { error.addSuppressed(closing) }
+                    throw error
+                }
+                return session
+            }
             val status = client.request("status", buildJsonObject { put("instanceId", profile.instanceId) }, operationId())
                 .getValue("instances").jsonArray.single().jsonObject
             check(status["instanceId"]?.jsonPrimitive?.content == profile.instanceId

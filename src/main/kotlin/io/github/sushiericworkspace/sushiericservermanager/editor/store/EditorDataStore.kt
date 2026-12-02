@@ -3,6 +3,8 @@ package io.github.sushiericworkspace.sushiericservermanager.editor.store
 import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopEditorStore
 import io.github.sushiericworkspace.sushiericservermanager.feature.moneyhistory.HistorySource
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterRequest
+import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunBinding
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.EditorDocumentSource
 import io.github.sushiericworkspace.sushiericservermanager.communication.database.PostgresHostReference
 
@@ -26,6 +28,12 @@ interface EditorDataStore {
     val offlineDirectory: java.io.File? get() = null
     /** 画面のI/O結果を認証済み接続へ固定する識別子。再接続時には別の実体を返します。 */
     val connectionIdentity: Any get() = this
+    /** 明示読戻しで、保存済み元商品要求だけをlookup接続へattachします。既定の接続は何もしません。 */
+    fun prepareProductReconcile(request: HostAdapterRequest,
+        binding: PostgresRunBinding?) = Unit
+    /** 通信可用性を偽装せず、managedの元商品要求だけに許す照合能力です。 */
+    fun canReconcileProduct(request: HostAdapterRequest,
+        binding: PostgresRunBinding?): Boolean = false
     val isAvailable: Boolean
     /** 接続と互換性の既存書込制限です。サーバーの比較書込能力は表しません。 */
     val isWritable: Boolean get() = isAvailable

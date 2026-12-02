@@ -3,6 +3,13 @@ package io.github.sushiericworkspace.sushiericservermanager.communication.manage
 import kotlinx.serialization.json.*
 import java.nio.file.Files
 import java.nio.file.Path
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import kotlin.test.*
 
@@ -36,6 +43,107 @@ class SshSupervisorClientTest {
             assertFailsWith<IllegalStateException> { client.request("io", buildJsonObject {}, "request-two") }
         }
         assertTrue(System.nanoTime() - started < java.util.concurrent.TimeUnit.SECONDS.toNanos(5))
+    }
+
+    @Test fun `送信とcloseが詰まってもfinishは期限内に未終了を返し解放後に再確認できる`() {
+        val process = BlockedProcess()
+        val client = SshSupervisorClient(process, timeoutSeconds = 1)
+        val executor = Executors.newSingleThreadExecutor()
+        var finish: Future<Exception?>? = null
+        try {
+            assertFailsWith<SupervisorFailure> { client.request("io", buildJsonObject {}, "blocked-request") }
+            assertTrue(process.writing.await(1, TimeUnit.SECONDS))
+            repeat(3) { client.abandon() }
+            finish = executor.submit<Exception?> {
+                try { client.finish(); null } catch (error: Exception) { error }
+            }
+            assertEquals("SSH仲介の終了が未確認です。", finish.get(3, TimeUnit.SECONDS)?.message)
+            assertTrue(process.isAlive)
+            assertEquals(0, process.waits.get(), "close待機が期限切れならprocess待機へ進まない")
+            assertFailsWith<IllegalStateException> { client.request("io", buildJsonObject {}, "unsent-request") }
+            process.release.countDown()
+            client.finish()
+            assertFalse(process.isAlive)
+            assertEquals(1, process.closes.get(), "abandonとfinishは同じcloseを追跡する")
+        } finally {
+            process.release.countDown()
+            finish?.get(5, TimeUnit.SECONDS)
+            client.finish()
+            executor.shutdown()
+            check(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun `通常finishは一度だけ要求し仲介終了後は再送しない`() = withChild("normal") { client ->
+        assertNotNull(client.request("status", buildJsonObject {}, "before-finish"))
+        client.finish()
+        assertFalse(client.isAvailable)
+        client.finish()
+        assertFailsWith<IllegalStateException> { client.request("io", buildJsonObject {}, "after-finish") }
+    }
+
+    @Test fun `処理中の要求が詰まってもabandonは要求monitorを待たず戻る`() {
+        val process = BlockedProcess()
+        val client = SshSupervisorClient(process, timeoutSeconds = 5)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val request = executor.submit<SupervisorFailure> {
+                assertFailsWith<SupervisorFailure> { client.request("io", buildJsonObject {}, "blocked-request") }
+            }
+            assertTrue(process.writing.await(1, TimeUnit.SECONDS))
+            executor.submit { client.abandon() }.get(1, TimeUnit.SECONDS)
+            assertFalse(client.isAvailable)
+            process.release.countDown()
+            request.get(5, TimeUnit.SECONDS)
+            client.finish()
+            assertEquals(1, process.closes.get())
+            assertFalse(process.isAlive)
+        } finally {
+            process.release.countDown()
+            client.finish()
+            executor.shutdown()
+            check(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun `finish応答停止も終了全体の期限内で戻り同じclientで終了だけ再確認する`() = withChild("silence") { client ->
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val finish = executor.submit<Exception?> {
+                try { client.finish(); null } catch (error: Exception) { error }
+            }
+            assertEquals("SSH仲介の終了が未確認です。", finish.get(3, TimeUnit.SECONDS)?.message)
+            assertFalse(client.isAvailable)
+            client.finish()
+        } finally {
+            executor.shutdown()
+            check(executor.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    /** writeとcloseが同じmonitorを使うpipe閉塞。解除は試験の所有者だけが行います。 */
+    private class BlockedProcess : Process() {
+        val writing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closes = AtomicInteger()
+        val waits = AtomicInteger()
+        private val ended = CountDownLatch(1)
+        private val output = object : OutputStream() {
+            @Synchronized override fun write(value: Int) { writing.countDown(); release.await() }
+            @Synchronized override fun write(value: ByteArray, offset: Int, length: Int) { writing.countDown(); release.await() }
+            @Synchronized override fun close() { closes.incrementAndGet(); ended.countDown() }
+        }
+        private val input = object : InputStream() {
+            override fun read(): Int { ended.await(); return -1 }
+        }
+        override fun getOutputStream() = output
+        override fun getInputStream() = input
+        override fun getErrorStream() = InputStream.nullInputStream()
+        override fun waitFor(): Int { ended.await(); return 0 }
+        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean { waits.incrementAndGet(); return ended.await(timeout, unit) }
+        override fun exitValue(): Int { check(!isAlive); return 0 }
+        override fun isAlive() = ended.count > 0
+        override fun destroy() = output.close()
     }
 
     private fun withChild(mode: String, action: (SshSupervisorClient) -> Unit) {

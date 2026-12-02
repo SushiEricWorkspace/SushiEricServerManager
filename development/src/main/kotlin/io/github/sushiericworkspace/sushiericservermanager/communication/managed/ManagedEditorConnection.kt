@@ -32,7 +32,7 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
             if (error.code == "FILE_NOT_FOUND") ManagerCompatibility.Missing else throw error
         }
         val store = ManagedEditorDataStore(active, compatibility)
-        check(EditorSession.managementClient.connect(ManagedManagementTransport(active))) {
+        if (profile.mode == ManagedMode.RUNNING) check(EditorSession.managementClient.connect(ManagedManagementTransport(active))) {
             "管理監視接続を確立できません。writer登録は保全されています。"
         }
         val legacyRoots = legacyManagedBackupRoots(FilePath.dataDirectory())
@@ -43,7 +43,7 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
     }
 
     override fun close() {
-        session?.close { EditorSession.managementClient.disconnect() }
+        session?.close { if (profile.mode == ManagedMode.RUNNING) EditorSession.managementClient.disconnect() }
         lease?.writerClosed()
     }
 

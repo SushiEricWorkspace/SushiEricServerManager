@@ -8,7 +8,9 @@ import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunB
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.*
 
 /** 接続のI/Oキューで使用し、画面確認に使った最新の定義hashを保存要求まで保持します。 */
-class ShopEditorStore(private val session: ShopSaveSession, private val writable: () -> Boolean = { true }) {
+class ShopEditorStore(private val session: ShopSaveSession, private val writable: () -> Boolean = { true },
+    private val canReconcileOriginal: ((HostAdapterRequest) -> Boolean)? = null,
+    private val completeOriginal: (HostAdapterRequest) -> Boolean = { false }) {
     fun close() = session.close()
     internal fun historySource() = session.historySource()
     internal val databaseBinding get() = session.databaseBinding()
@@ -21,7 +23,7 @@ class ShopEditorStore(private val session: ShopSaveSession, private val writable
 
     internal fun upload(request: HostAdapterRequest, reconcile: Boolean = false,
         binding: PostgresRunBinding? = null): StoreResult<Unit> = try {
-        check(writable()) { "この接続は読取専用です。" }
+        check(if (reconcile) canReconcileOriginal?.invoke(request) ?: writable() else writable()) { "この接続は読取専用です。" }
         require(binding == databaseBinding) { "商品要求のDB/world/generationが接続先と一致しません。再確認してください。" }
         val response = if (reconcile) session.reconcile(request) else session.execute(request)
         if (response.status == HostAdapterStatus.SUCCESS && response.result is HostAdapterResult.Edited)
@@ -30,6 +32,10 @@ class ShopEditorStore(private val session: ShopSaveSession, private val writable
     } catch (error: Exception) {
         StoreResult.Failure(StoreError(StoreErrorCode.PENDING_REVIEW, request.requestId, error.message, error))
     }
+
+    /** managedの正式COMPLETEに限る元要求の確認証拠。通常読込のSUCCESSには付与しません。 */
+    fun confirmedOriginal(request: HostAdapterRequest, binding: PostgresRunBinding?): Boolean =
+        binding == databaseBinding && completeOriginal(request)
 
     fun load(id: String): StoreResult<HostProductRead> = try {
         val response = session.read(listOf(id))
@@ -77,7 +83,10 @@ class ShopEditorStore(private val session: ShopSaveSession, private val writable
 
     /** UIで元要求を確認してから呼びます。新IDの再試行には変換しません。 */
     fun reconcile(): HostAdapterResponse {
-        check(writable()) { "この接続は読取専用です。" }
+        val originalGuard = canReconcileOriginal
+        check(if (originalGuard == null) writable() else originalGuard(requireNotNull(session.pending()))) {
+            "元要求を照合できません。"
+        }
         return session.reconcile()
     }
 

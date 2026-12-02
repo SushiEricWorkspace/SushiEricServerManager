@@ -34,6 +34,7 @@ class FakeConnection:
     def request(self, command, payload, *, operation_id, timeout):
         if self.unknown: raise RegistryError("CONNECTION_PENDING", "保留")
         self.calls.append((command, payload, operation_id))
+        self.last_timeout = timeout
         if self.failure:
             self.unknown = True
             raise RegistryError("SSH_UNAVAILABLE", "応答喪失")
@@ -180,6 +181,60 @@ class SshBridgeTests(unittest.TestCase):
     def test_frame_rejects_oversize_and_truncated_response(self):
         for body in ((65537).to_bytes(4,"big"), b"\x00\x00", (5).to_bytes(4,"big")+b"{}"):
             with self.assertRaises((ValueError, EOFError, RegistryError)): bridge.read_frame(io.BytesIO(body))
+
+
+    def offline_binding(self):
+        return {key: value for key, value in self.binding.items() if key not in {"runId", "nonce"}} | {
+            "writerMode": "offline-pg", "storageContractVersion": 2}
+
+    def test_offline_open_does_not_inject_running_identity_and_uses_p_deadline(self):
+        binding = self.offline_binding()
+        self.call("writer-open", dict(binding, intent="edit", owner="test-owner", timeoutSeconds=120))
+        connection = self.manager.writers["persistent-01"]
+        self.assertEqual(dict(binding, intent="edit", owner="test-owner", timeoutSeconds=120), connection.calls[0][1])
+        self.assertEqual(125, connection.last_timeout)
+        self.assertEqual(binding, self.manager.bindings["persistent-01"])
+        self.call("writer-io", dict(binding, request={"action": "host", "kind": "read"}, timeoutSeconds=30))
+        self.assertEqual(35, connection.last_timeout)
+        self.assertEqual({"request": {"action": "host", "kind": "read"}, "timeoutSeconds": 30}, connection.calls[-1][1])
+
+    def test_offline_lookup_replaces_only_own_writer_and_keeps_original_binding(self):
+        binding = self.offline_binding()
+        self.call("writer-open", dict(binding, intent="edit", owner="test-owner", timeoutSeconds=120))
+        old = self.manager.writers["persistent-01"]
+        self.call("writer-open", dict(binding, intent="lookup", originalOperationId="original", owner="test-owner", timeoutSeconds=30))
+        connection = self.manager.writers["persistent-01"]
+        self.assertIsNot(old, connection)
+        self.assertTrue(old.unknown)
+        self.assertEqual(35, connection.last_timeout)
+        self.assertEqual(binding, self.manager.bindings["persistent-01"])
+        self.call("writer-io", dict(binding, request={"action": "host-lookup", "originalOperationId": "original", "requestJson": "元本文"}, timeoutSeconds=60))
+        self.assertEqual(65, connection.last_timeout)
+        self.assertEqual(["open", "io"], [c[0] for c in connection.calls])
+        self.assertFalse(any(c[0].startswith("monitor-") for c in connection.calls))
+
+    def test_offline_check_and_close_receive_only_current_timeout_and_original_id(self):
+        binding = self.offline_binding()
+        self.call("writer-open", dict(binding, intent="lookup", originalOperationId="original", owner="test-owner"))
+        connection = self.manager.writers["persistent-01"]
+        self.call("writer-check", dict(binding, originalOperationId="original", timeoutSeconds=5))
+        self.assertEqual(("check", {"originalOperationId": "original", "timeoutSeconds": 5}), connection.calls[-1][:2])
+        self.assertEqual(10, connection.last_timeout)
+        self.call("writer-close", dict(binding, drained=True, disconnected=True, timeoutSeconds=60))
+        self.assertEqual(("close", {"timeoutSeconds": 60}), connection.calls[-1][:2])
+        self.assertEqual(65, connection.last_timeout)
+
+    def test_offline_timeout_invalid_shapes_are_rejected_before_connection(self):
+        for seconds in (True, False, 0, -1, 1.5, "30", 121):
+            with self.subTest(seconds=seconds):
+                with self.assertRaises(RegistryError):
+                    self.call("writer-open", dict(self.offline_binding(), intent="edit", owner="test-owner", timeoutSeconds=seconds))
+        self.assertFalse(self.manager.writers)
+
+    def test_unknown_mode_is_rejected_before_connection(self):
+        with self.assertRaises(RegistryError):
+            self.call("writer-open", dict(self.offline_binding(), writerMode="other", intent="edit", owner="test-owner"))
+        self.assertFalse(self.manager.writers)
 
 
 if __name__ == "__main__": unittest.main()

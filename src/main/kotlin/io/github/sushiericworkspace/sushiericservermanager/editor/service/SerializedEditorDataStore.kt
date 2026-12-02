@@ -1,6 +1,8 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.service
 
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterRequest
+import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunBinding
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataStore
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataDescriptor
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreResult
@@ -12,6 +14,14 @@ internal class SerializedEditorDataStore(
     private val delegate: EditorDataStore,
     private val lock: Any
 ) : EditorDataStore by delegate {
+    override fun prepareProductReconcile(
+        request: HostAdapterRequest,
+        binding: PostgresRunBinding?
+    ) = synchronized(lock) { delegate.prepareProductReconcile(request, binding) }
+    override fun canReconcileProduct(
+        request: HostAdapterRequest,
+        binding: PostgresRunBinding?
+    ) = synchronized(lock) { delegate.canReconcileProduct(request, binding) }
     override fun closeDatabase() = synchronized(lock) { delegate.closeDatabase() }
     override fun <T : ManagedData<T, *>> list(descriptor: EditorDataDescriptor<T>): StoreResult<List<StoreResource>> =
         synchronized(lock) { delegate.list(descriptor) }

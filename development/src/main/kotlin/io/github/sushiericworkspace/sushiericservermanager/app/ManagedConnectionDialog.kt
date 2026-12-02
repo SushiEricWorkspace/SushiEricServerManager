@@ -60,6 +60,9 @@ internal object ManagedConnectionDialog {
         val details = Label().apply { isWrapText = true }
         val status = Label().apply { isWrapText = true; id = "managed-status" }
         val responsibility = Label().apply { isWrapText = true; id = "managed-responsibility" }
+        val mode = ComboBox<ManagedMode>().apply {
+            id = "managed-mode"; items.setAll(ManagedMode.entries); value = ManagedMode.RUNNING
+        }
         val instance = ComboBox<JsonObject>().apply { id = "managed-instance"; maxWidth = Double.MAX_VALUE }
         fun instanceText(row: JsonObject): String {
             val name = service?.profile?.instances?.find { it["instanceId"] == row["instanceId"] }?.get("displayName")?.jsonPrimitive?.content
@@ -171,7 +174,9 @@ internal object ManagedConnectionDialog {
                 }
             select.isDisable = current?.uncertain == true || held
             save.isDisable = select.isDisable || current == null
-            connect.isDisable = !usable || state != "RUNNING" || !(selectedLoan || reconnectable || !held && handoff.value != null)
+            connect.isDisable = !usable || if (mode.value == ManagedMode.OFFLINE_PG)
+                !(selectedLoan && loan?.source == ManagedLease.Source.MANAGER && state in setOf("READY", "LEASED_STOPPED"))
+                else state != "RUNNING" || !(selectedLoan || reconnectable || !held && handoff.value != null)
             start.text = if (loan == null && state == "AVAILABLE") "借りて初期化・起動" else "起動"
             start.isDisable = !usable || preset == null || !(owned && state in setOf("READY", "LEASED_STOPPED") || loan == null && state == "AVAILABLE"
                 && row?.get("owner") == JsonNull && row?.get("leaseExpired")?.jsonPrimitive?.boolean == false
@@ -235,13 +240,14 @@ internal object ManagedConnectionDialog {
             }
         }
         fun connection(loan: ManagedLease): () -> Unit {
-            val selected = Selection(loan.connectionProfile(service!!.profile), loan)
+            val selected = Selection(loan.connectionProfile(service!!.profile, mode.value), loan)
             return { result = selected; stage.close() }
         }
         instance.valueProperty().addListener { _, _, row ->
             updateHandoffs(); display()
             if (row != null && service != null) { settings.setProperty(prefix() + "instance", row.getValue("instanceId").jsonPrimitive.content); saveSettings() }
         }
+        mode.valueProperty().addListener { _, _, _ -> display() }
         handoff.valueProperty().addListener { _, _, _ -> display() }
         environments.valueProperty().addListener { _, _, file ->
             if (!selectingEnvironment && file != null) {
@@ -283,7 +289,7 @@ internal object ManagedConnectionDialog {
         connect.setOnAction {
             val id = instance.value.getValue("instanceId").jsonPrimitive.content
             val offered = handoff.value
-            background(message = "接続しています。") { connection(service!!.connect(id, offered)) }
+            background(message = "接続しています。") { connection(service!!.connect(id, offered, mode.value)) }
         }
         fun confirm(text: String): Boolean = Alert(Alert.AlertType.CONFIRMATION, text, ButtonType.OK, ButtonType.CANCEL)
             .apply { initOwner(stage); headerText = null; applyCommonStyle() }.showAndWait().orElse(ButtonType.CANCEL) == ButtonType.OK
@@ -312,7 +318,7 @@ internal object ManagedConnectionDialog {
         val configuration = TitledPane("初回設定・環境情報", VBox(8.0, select, sshSettings, details, Label("借用時のowner"), presetOwner,
             Label("配置済みbundle ID"), artifact, Label("空枠のseed"), seed, Label("リセット元template（使わない場合は空欄）"), template, eula, save)
             .apply { styleClass.add("common-root"); padding = Insets(8.0) }).apply { isExpanded = service == null && settings.getProperty("profile") == null }
-        val form = VBox(12.0, environments, profileLabel, instance, handoff, FlowPane(8.0, 8.0, connect, start, stop, reset, release, refresh),
+        val form = VBox(12.0, environments, profileLabel, mode, instance, handoff, FlowPane(8.0, 8.0, connect, start, stop, reset, release, refresh),
             responsibility, status, progressRow, configuration, cancel).apply { styleClass.add("common-root"); padding = Insets(16.0) }
         stage.scene = Utility.createScene(AppScreen.WIDGETS_ONLY, 740.0, 540.0, customRoot = ScrollPane(form).apply {
             isFitToWidth = true
