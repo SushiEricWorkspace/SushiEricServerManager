@@ -22,6 +22,15 @@ def offline_timeout(command, payload):
 
 
 def execute(request, *, lease_check=None):
+    try:
+        return _execute(request, lease_check=lease_check)
+    except Exception as error:
+        # この入口のlookup-tokenはprivate読取だけで、P通信・貸出更新を行わない。
+        if request.get("command") == "lookup-token": error.rejected_before_effect = True
+        raise
+
+
+def _execute(request, *, lease_check=None):
     cli = Path(request["cli"])
     sys.path.insert(0, str(cli.parent))
     from dev_server.connection_profiles import ConnectionStore, local_request, profile_hash, validate_handoff, check_handoff
@@ -40,7 +49,7 @@ def execute(request, *, lease_check=None):
         require(Path(profile["python"]).resolve() == Path(sys.executable).resolve() and Path(profile["cli"]).resolve() == cli.resolve(),
                 "PROFILE_CHANGED", "PythonまたはCLIが一致しません")
     else:
-        require(lease_check is not None, "UNAVAILABLE", "SSH仲介の検査が必要です")
+        require(lease_check is not None or request.get("command") == "lookup-token", "UNAVAILABLE", "SSH仲介の検査が必要です")
     command = request["command"]
     def pending_manager_operations():
         directory = store.directory / "manager-operations"

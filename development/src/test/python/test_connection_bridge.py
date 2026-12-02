@@ -36,7 +36,9 @@ class BridgeTests(unittest.TestCase):
         record = json.loads(before)
         record['profileHash'] = 'a' * 64
         self.store._write(path, record, replace=True)
-        with self.assertRaises(RegistryError): self.request('lookup-token', recordId='saved-stop')
+        with self.assertRaises(RegistryError) as rejected: self.request('lookup-token', recordId='saved-stop')
+        self.assertEqual('PROFILE_CHANGED', rejected.exception.code)
+        self.assertTrue(rejected.exception.rejected_before_effect)
 
     def test_lookup_token_rejects_unknown_and_wrong_record_and_uses_prepared_generation(self):
         self.request('journal', 'prepared', operation='prepare', payload=dict(self.token, expectedGeneration=None))
@@ -48,7 +50,8 @@ class BridgeTests(unittest.TestCase):
         for change in ({'profileId': 'other'}, {'operationId': 'other'}, {'command': 'acquire'}, {'state': 'UNKNOWN'}):
             record = dict(json.loads(before), **change)
             self.store._write(path, record, replace=True)
-            with self.assertRaises(RegistryError): self.request('lookup-token', recordId='prepared')
+            with self.assertRaises(RegistryError) as rejected: self.request('lookup-token', recordId='prepared')
+            self.assertTrue(rejected.exception.rejected_before_effect)
         path.write_bytes(before)
         with self.assertRaises(RegistryError): self.request('lookup-token', recordId='../prepared')
 

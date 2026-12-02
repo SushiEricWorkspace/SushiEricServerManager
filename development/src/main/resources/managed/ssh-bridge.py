@@ -50,8 +50,10 @@ class ManagerSshBridge:
     def execute(self, command, payload, operation):
         from dev_server.registry import require
         from dev_server.connection_profiles import TOKEN_FIELDS
+        if command == "lookup-token":
+            return self.private_bridge.execute(dict(self.configuration, **payload, command=command, operationId=operation))
         require(self.store.profile(self.profile["profileId"]) == self.profile, "PROFILE_CHANGED", "プロファイルが変わっています")
-        if command in {"profile", "journal", "finish", "claim", "offers", "reoffer", "lookup-token"}:
+        if command in {"profile", "journal", "finish", "claim", "offers", "reoffer"}:
             request = dict(self.configuration, **payload, command=command, operationId=operation)
             return self.private_bridge.execute(request, lease_check=lambda token:
                 self.result(self.connection(token["instanceId"]), "lease-check", token, operation))
