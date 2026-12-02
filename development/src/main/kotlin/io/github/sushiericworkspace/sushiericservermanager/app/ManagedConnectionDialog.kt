@@ -13,6 +13,7 @@ import javafx.scene.layout.HBox
 import javafx.scene.layout.FlowPane
 import javafx.scene.layout.VBox
 import javafx.stage.FileChooser
+import javafx.stage.DirectoryChooser
 import javafx.stage.Modality
 import javafx.stage.Stage
 import javafx.util.Duration
@@ -28,7 +29,7 @@ import kotlin.concurrent.thread
 
 /** 初回設定を再利用し、日常の接続・起動・停止・リセットを明示ボタンから操作します。 */
 internal object ManagedConnectionDialog {
-    data class Selection(val profile: ManagedProfile, val lease: ManagedLease)
+    data class Selection(val profile: ManagedProfile, val lease: ManagedLease? = null, val lookupBackup: ManagedLookupBackup? = null)
     private var service: ManagedConnectionService? = null
     private val settingsFile get() = FilePath.dataDirectory().resolve("development-connection.properties")
     private val settings = Properties()
@@ -124,6 +125,7 @@ internal object ManagedConnectionDialog {
         val save = Button("初回設定を保存").apply { id = "managed-preset-save" }
         val refresh = Button("更新").apply { id = "managed-refresh" }
         val connect = Button("接続").apply { id = "managed-connect" }
+        val restore = Button("元保存の照合を復元").apply { id = "managed-restore-lookup" }
         val start = Button("起動").apply { id = "managed-start" }
         val stop = Button("停止").apply { id = "managed-stop" }
         val reset = Button("リセット").apply { id = "managed-reset" }
@@ -150,7 +152,7 @@ internal object ManagedConnectionDialog {
                 }
             }
         }
-        val actions = listOf(select, save, refresh, connect, start, stop, reset, release)
+        val actions = listOf(select, save, refresh, connect, restore, start, stop, reset, release)
         fun display() {
             val current = service
             profileLabel.text = current?.profile?.let { it.name + " / " + it.json.getValue("host").jsonPrimitive.content } ?: "初回設定で環境を登録してください"
@@ -185,6 +187,7 @@ internal object ManagedConnectionDialog {
             reset.isDisable = !owned || state != "LEASED_STOPPED" || preset?.templateId.isNullOrEmpty()
             release.isDisable = !owned || state != "LEASED_STOPPED"
             refresh.isDisable = current == null
+            restore.isDisable = current == null || EditorSession.connection != null
             environments.isDisable = busy || current?.uncertain == true || held
             instance.isDisable = held
             handoff.isDisable = held
@@ -291,6 +294,20 @@ internal object ManagedConnectionDialog {
             val offered = handoff.value
             background(message = "接続しています。") { connection(service!!.connect(id, offered, mode.value)) }
         }
+        restore.setOnAction {
+            fun file(title: String) = FileChooser().apply { this.title = title; extensionFilters.add(FileChooser.ExtensionFilter("保存記録", "*.json")) }.showOpenDialog(stage)
+            val original = file("元保存のhost-original.jsonを選択") ?: return@setOnAction
+            val record = file("元貸出の完了保存記録を選択（停止・世代準備等）") ?: return@setOnAction
+            val documents = DirectoryChooser().apply { title = "保存元・宛先の共通文書バックアップ領域を選択" }.showDialog(stage) ?: return@setOnAction
+            val local = DirectoryChooser().apply { title = "元のローカル保存先を選択" }.showDialog(stage) ?: return@setOnAction
+            val current = service!!.profile
+            val owner = presetOwner.text
+            background(message = "元保存の照合接続を準備しています。") {
+                val selected = Selection(current.lookupProfile(record.toPath(), owner),
+                    lookupBackup = ManagedLookupBackup(original, documents, local))
+                return@background { result = selected; stage.close() }
+            }
+        }
         fun confirm(text: String): Boolean = Alert(Alert.AlertType.CONFIRMATION, text, ButtonType.OK, ButtonType.CANCEL)
             .apply { initOwner(stage); headerText = null; applyCommonStyle() }.showAndWait().orElse(ButtonType.CANCEL) == ButtonType.OK
         start.setOnAction {
@@ -318,7 +335,7 @@ internal object ManagedConnectionDialog {
         val configuration = TitledPane("初回設定・環境情報", VBox(8.0, select, sshSettings, details, Label("借用時のowner"), presetOwner,
             Label("配置済みbundle ID"), artifact, Label("空枠のseed"), seed, Label("リセット元template（使わない場合は空欄）"), template, eula, save)
             .apply { styleClass.add("common-root"); padding = Insets(8.0) }).apply { isExpanded = service == null && settings.getProperty("profile") == null }
-        val form = VBox(12.0, environments, profileLabel, mode, instance, handoff, FlowPane(8.0, 8.0, connect, start, stop, reset, release, refresh),
+        val form = VBox(12.0, environments, profileLabel, mode, instance, handoff, FlowPane(8.0, 8.0, connect, restore, start, stop, reset, release, refresh),
             responsibility, status, progressRow, configuration, cancel).apply { styleClass.add("common-root"); padding = Insets(16.0) }
         stage.scene = Utility.createScene(AppScreen.WIDGETS_ONLY, 740.0, 540.0, customRoot = ScrollPane(form).apply {
             isFitToWidth = true

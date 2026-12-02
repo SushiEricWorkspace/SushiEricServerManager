@@ -1,6 +1,8 @@
 package io.github.sushiericworkspace.sushiericservermanager.communication.managed
 
 import kotlinx.serialization.json.*
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterAction
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.PostgresOfflineLookupCodec
 import java.io.File
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -104,6 +106,44 @@ class ManagedSession private constructor(
     }
 
     companion object {
+        /** 元workspaceのmetadataと現在の同profile TOKENだけでlookupを復元します。新規編集admissionは行いません。 */
+        fun restoreLookup(profile: ManagedProfile, file: File, connect: () -> SupervisorClient = { profile.freshClient() }): ManagedSession {
+            require(profile.mode == ManagedMode.OFFLINE_PG && file.name == "host-original.json")
+            require(!java.nio.file.Files.isSymbolicLink(file.toPath()) && file.isFile)
+            val bytes = file.inputStream().use { it.readNBytes(CliSupervisorClient.IPC_LIMIT * 2 + 1) }
+            require(bytes.size <= CliSupervisorClient.IPC_LIMIT * 2)
+            val saved = Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)).jsonObject
+            require(saved.keys == setOf("sessionId", "binding", "requestJson", "requestBodySha256", "requestSha256"))
+            val sessionId = saved.getValue("sessionId").jsonPrimitive.content
+            require(java.util.UUID.fromString(sessionId).toString() == sessionId)
+            val raw = saved.getValue("requestJson").jsonPrimitive.content.encodeToByteArray()
+            require(raw.size <= 56 * 1024 && saved["requestBodySha256"] == JsonPrimitive(sha256(raw)))
+            val request = PostgresOfflineLookupCodec.decodeRequest(raw)
+            val bindingValue = saved.getValue("binding").jsonObject
+            require(request.version == 1 && request.action is HostAdapterAction.Edit &&
+                request.worldUuid == bindingValue.getValue("worldUuid").jsonPrimitive.content &&
+                saved["requestSha256"] == JsonPrimitive(PostgresOfflineLookupCodec.requestHash(request)))
+            require(profile.fixedBinding?.get("expectedGeneration") == bindingValue["generation"])
+            val token = buildJsonObject {
+                put("instanceId", profile.instanceId); put("leaseId", profile.leaseId); put("epoch", profile.epoch)
+                put("expectedGeneration", bindingValue.getValue("generation"))
+                put("writerMode", "offline-pg"); put("storageContractVersion", 2); put("sessionId", sessionId)
+            }
+            val hash = sha256((profile.target.identity + "\u0000" + token.filterKeys { it != "leaseId" }).encodeToByteArray())
+            val workspace = file.absoluteFile.parentFile
+            require(workspace.name == hash) { "元profile・世代・sessionの保存領域が一致しません。" }
+            val client = connect()
+            val session = ManagedSession(profile, client, token, workspace, 0, {}, {})
+            val offline = ManagedOfflineSession(profile, token, workspace, client, {}, lookupOnly = true)
+            session.offline = offline
+            session.state = State.UNKNOWN
+            try { offline.restore(saved) } catch (error: Exception) {
+                try { offline.failedOpen() } catch (closing: Exception) { error.addSuppressed(closing) }
+                throw error
+            }
+            return session
+        }
+
         /** 照合済みRUNNINGに参加します。固定された引継ぎ識別を再生成・世代追従しません。 */
         fun open(profile: ManagedProfile, storage: Path, client: SupervisorClient = profile.client(),
                  admissionGuard: () -> Unit = {}, onUnknown: () -> Unit = {}): ManagedSession {

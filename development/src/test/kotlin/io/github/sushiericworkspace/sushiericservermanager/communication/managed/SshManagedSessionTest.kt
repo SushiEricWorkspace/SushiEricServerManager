@@ -1,8 +1,10 @@
 package io.github.sushiericworkspace.sushiericservermanager.communication.managed
 
 import io.github.sushiericworkspace.sushiericservermanager.communication.management.*
+import io.github.sushiericworkspace.sushiericservermanager.editor.upload.ManagedOfflineReadbackTest
 import kotlinx.serialization.json.*
 import java.nio.file.Path
+import java.nio.file.Files
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -11,6 +13,119 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.*
 
 class SshManagedSessionTest {
+    @Test fun `lookupProfileのローカル拒否も元codeと作用前flagを保持する`() = withProfiles { profile, _, _ ->
+        val client = profile.client() as SshSupervisorClient
+        val token = buildJsonObject {
+            put("instanceId", "instance-01"); put("leaseId", "private-lease"); put("epoch", 1); put("expectedGeneration", "generation-01")
+        }
+        client.request("journal", buildJsonObject { put("operation", "stop"); put("payload", token) }, "local-rejected")
+        client.request("finish", buildJsonObject { put("result", buildJsonObject {}) }, "local-rejected")
+        val record = profile.file.parent.parent.resolve("manager-operations/local-rejected.json")
+        val original = Files.readAllBytes(record)
+        val saved = Json.parseToJsonElement(original.decodeToString()).jsonObject
+        Files.writeString(record, JsonObject(saved + ("profileHash" to JsonPrimitive("a".repeat(64)))).toString())
+        val rejected = assertFailsWith<SupervisorFailure> { profile.lookupProfile(record, "test-owner") }
+        assertEquals("PROFILE_CHANGED", rejected.code)
+        assertTrue(rejected.rejectedBeforeEffect)
+        assertTrue(client.isAvailable)
+        Files.write(record, original)
+        assertEquals("private-lease", profile.lookupProfile(record, "test-owner").leaseId)
+        assertContentEquals(original, Files.readAllBytes(record))
+    }
+
+    @Test fun `新しいSSH brokerはlease-checkなしで元sessionをopen check lookup closeする`() = withProfiles { one, _, storage ->
+        ManagedOfflineReadbackTest().restoredSsh(one, storage)
+    }
+
+    @Test fun `終了済み共有profile clientでも選択記録からlookup復元を開始できる`() = withProfiles { profile, _, storage ->
+        val client = profile.client() as SshSupervisorClient
+        val token = buildJsonObject {
+            put("instanceId", "instance-01"); put("leaseId", "private-lease"); put("epoch", 1); put("expectedGeneration", "generation-01")
+        }
+        client.request("journal", buildJsonObject { put("operation", "stop"); put("payload", token) }, "original-stop")
+        client.request("finish", buildJsonObject { put("result", buildJsonObject {}) }, "original-stop")
+        val record = profile.file.parent.parent.resolve("manager-operations/original-stop.json")
+        val before = Files.readAllBytes(record)
+        val lease = ManagedLease(ManagedLease.Source.MANAGER, "test-owner", client, token,
+            System.currentTimeMillis() / 1000.0 + 3600, null, { _, _, _, _ -> })
+        lease.holdUnknown()
+        client.finish()
+        val restored = profile.lookupProfile(record, "test-owner")
+        assertEquals("private-lease", restored.leaseId)
+        assertEquals(ManagedMode.OFFLINE_PG, restored.mode)
+        assertEquals(ManagedLease.State.UNKNOWN, lease.state)
+        assertFalse(client.isAvailable)
+        assertSame(client, (restored.target as ManagedTarget.Ssh).client)
+        assertContentEquals(before, Files.readAllBytes(record))
+        ManagedOfflineReadbackTest().restoredSsh(profile, storage)
+    }
+
+    @Test fun `private拒否frame後も同じSSH clientで再読取とlease tickを継続する`() = withProfiles { profile, _, storage ->
+        val directory = storage.parent.resolve("framed-bridge").apply { toFile().mkdirs() }
+        for (name in listOf("ssh-bridge.py", "connection-bridge.py")) {
+            Files.write(directory.resolve(name), requireNotNull(javaClass.getResourceAsStream("/managed/$name")).use { it.readBytes() })
+        }
+        val script = directory.resolve("fixture.py")
+        Files.writeString(script, """
+            import importlib.util, sys, time
+            from pathlib import Path
+            sys.path.insert(0, str(Path(sys.argv[1]).parent))
+            import dev_server.ssh_connection
+            class FakeConnection:
+                def __init__(self, *args, **kwargs): self.closed=False
+                def request(self, command, payload, *, operation_id, timeout):
+                    if command=='stop':
+                        return {'ok':False,'operationId':operation_id,'error':{'code':'REMOTE_UNKNOWN'}}
+                    if command=='close': self.closed=True
+                    return {'ok':True,'operationId':operation_id,'result':{'instanceId':'instance-01','expiresAt':time.time()+3600,'closed':True}}
+                def _unknown(self): self.closed=True
+            dev_server.ssh_connection.SshConnection=FakeConnection
+            spec=importlib.util.spec_from_file_location('framed_bridge',Path(__file__).with_name('ssh-bridge.py'))
+            bridge=importlib.util.module_from_spec(spec);spec.loader.exec_module(bridge)
+            bridge.main()
+        """.trimIndent())
+        val process = ProcessBuilder(requireNotNull(System.getenv("MANAGED_PYTHON")), "-B", script.toString(),
+            profile.configuration.getValue("cli").jsonPrimitive.content).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        val client = SshSupervisorClient(process, timeoutSeconds = 5)
+        val token = buildJsonObject {
+            put("instanceId", "instance-01"); put("leaseId", "private-lease"); put("epoch", 1); put("expectedGeneration", "generation-01")
+        }
+        val lease = ManagedLease(ManagedLease.Source.MANAGER, "test-owner", client, token,
+            System.currentTimeMillis() / 1000.0 + 3600, null, { command, payload, operation, result ->
+                client.request(if (result == null) "journal" else "finish", buildJsonObject {
+                    if (result == null) { put("operation", command); put("payload", payload) } else put("result", result)
+                }, operation)
+            })
+        try {
+            client.request("configure", profile.configuration, operationId())
+            client.request("journal", buildJsonObject { put("operation", "stop"); put("payload", token) }, "framed-stop")
+            client.request("finish", buildJsonObject { put("result", buildJsonObject {}) }, "framed-stop")
+            val record = profile.file.parent.parent.resolve("manager-operations/framed-stop.json")
+            val original = Files.readAllBytes(record)
+            val saved = Json.parseToJsonElement(original.decodeToString()).jsonObject
+            Files.writeString(record, JsonObject(saved + ("profileHash" to JsonPrimitive("a".repeat(64)))).toString())
+            val rejected = assertFailsWith<SupervisorFailure> {
+                client.request("lookup-token", buildJsonObject { put("recordId", "framed-stop") }, operationId())
+            }
+            assertEquals("PROFILE_CHANGED", rejected.code)
+            assertTrue(rejected.rejectedBeforeEffect)
+            assertTrue(client.isAvailable)
+            assertTrue(process.isAlive)
+            Files.write(record, original)
+            assertEquals(token, client.request("lookup-token", buildJsonObject { put("recordId", "framed-stop") }, operationId())["token"])
+            lease.tick()
+            assertEquals(ManagedLease.State.ACTIVE, lease.state)
+            assertContentEquals(original, Files.readAllBytes(record))
+            val unknown = assertFailsWith<SupervisorFailure> { client.request("stop", token, operationId()) }
+            assertEquals("REMOTE_UNKNOWN", unknown.code)
+            assertFalse(unknown.rejectedBeforeEffect)
+            assertFalse(client.isAvailable)
+        } finally {
+            lease.abort()
+            client.finish()
+            check(process.waitFor(5, TimeUnit.SECONDS))
+        }
+    }
     @Test fun `二ホスト二枠の同一公開IDとcache領域を分離し外部ManagerのPIDを送らない`() = withProfiles { one, two, storage ->
         val fixture = ManagedSessionTest.Fixture(storage)
         val targets = listOf(ManagedTarget.Ssh(one, "test-owner", fixture), ManagedTarget.Ssh(two, "test-owner", fixture))

@@ -22,6 +22,15 @@ def offline_timeout(command, payload):
 
 
 def execute(request, *, lease_check=None):
+    try:
+        return _execute(request, lease_check=lease_check)
+    except Exception as error:
+        # この入口のlookup-tokenはprivate読取だけで、P通信・貸出更新を行わない。
+        if request.get("command") == "lookup-token": error.rejected_before_effect = True
+        raise
+
+
+def _execute(request, *, lease_check=None):
     cli = Path(request["cli"])
     sys.path.insert(0, str(cli.parent))
     from dev_server.connection_profiles import ConnectionStore, local_request, profile_hash, validate_handoff, check_handoff
@@ -40,7 +49,7 @@ def execute(request, *, lease_check=None):
         require(Path(profile["python"]).resolve() == Path(sys.executable).resolve() and Path(profile["cli"]).resolve() == cli.resolve(),
                 "PROFILE_CHANGED", "PythonまたはCLIが一致しません")
     else:
-        require(lease_check is not None, "UNAVAILABLE", "SSH仲介の検査が必要です")
+        require(lease_check is not None or request.get("command") == "lookup-token", "UNAVAILABLE", "SSH仲介の検査が必要です")
     command = request["command"]
     def pending_manager_operations():
         directory = store.directory / "manager-operations"
@@ -64,6 +73,25 @@ def execute(request, *, lease_check=None):
     if command == "profile":
         with build_lock(store.directory / "handoffs.lock"):
             return {"profile": profile, "pendingManagerOperation": pending_manager_operations()}
+    if command == "lookup-token":
+        identifier(request["recordId"], "recordId")
+        with build_lock(store.directory / "handoffs.lock"):
+            path = store.directory / "manager-operations" / (request["recordId"] + ".json")
+            record = store._read(path)
+            require(path.stat().st_nlink == 1 and record.get("profileId") == profile["profileId"]
+                    and record.get("profileHash") == profile_hash(profile), "PROFILE_CHANGED", "元プロファイルの保存記録が必要です")
+            require(record.get("state") == "COMPLETED" and record.get("operationId") == request["recordId"],
+                    "OPERATION_CONFLICT", "完了した元貸出記録を選択してください")
+            require(record.get("command") in {"start", "stop", "recover", "prepare", "reset", "restore"},
+                    "INVALID_INPUT", "世代が確定した元貸出記録が必要です")
+            token = {name: record["payload"][name] for name in ("instanceId", "leaseId", "epoch", "expectedGeneration")}
+            if record["command"] in {"prepare", "reset", "restore"}:
+                token["expectedGeneration"] = record["result"]["generation"]
+            require(isinstance(token["leaseId"], str) and token["leaseId"] and type(token["epoch"]) is int and token["epoch"] > 0
+                    and isinstance(token["expectedGeneration"], str) and token["expectedGeneration"]
+                    and any(row["instanceId"] == token["instanceId"] for row in profile["instances"]),
+                    "INVALID_INPUT", "元貸出TOKENを確認してください")
+            return {"token": token}
     if command == "offers":
         candidates = {row["instanceId"] for row in profile["instances"]}
         offered = []
@@ -151,6 +179,7 @@ def main():
     except Exception as error:
         response = {"ok": False, "operationId": operation,
                     "error": {"code": getattr(error, "code", "RESULT_UNKNOWN")}}
+        if getattr(error, "rejected_before_effect", False): response["error"]["rejectedBeforeEffect"] = True
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(response, ensure_ascii=False, allow_nan=False))
 

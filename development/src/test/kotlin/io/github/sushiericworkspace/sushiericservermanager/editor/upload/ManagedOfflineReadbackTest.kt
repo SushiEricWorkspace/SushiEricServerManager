@@ -15,6 +15,170 @@ import kotlin.test.*
 
 /** JavaFX・PGを起動せず、保存台帳の読戻し入口から正式codecを使うfake Pまで接続します。 */
 class ManagedOfflineReadbackTest {
+    @Test fun `再生成sessionは保存元台帳と元本文からlookupだけを復元する`() = withFixture { f ->
+        val operation = f.pending("closed")
+        val file = f.session.workspace.resolve("host-original.json")
+        val raw = file.readBytes()
+        f.service.closeIo()
+        f.peer.calls.clear()
+        val restored = restore(f.profile, file) { f.peer }
+        val store = ManagedEditorDataStore(restored, ManagerCompatibility.Unchecked)
+        val root = f.session.workspace.parentFile.parentFile
+        val service = EditorDataService(store, root.resolve("autosave"), root.resolve("documents"), root.resolve("local"))
+        try {
+            assertEquals(f.session.identity, restored.identity)
+            assertEquals(f.service.documentSource, service.documentSource)
+            assertEquals(listOf("writer-check", "writer-open"), f.peer.calls.map { it.first })
+            assertEquals("lookup", requireNotNull(restored.offline).access)
+            assertFalse(store.isWritable)
+            assertFalse(store.isAvailable)
+            assertTrue(store.canReconcileProduct(f.request, f.peer.binding))
+            val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).readback(operation)).value
+            assertTrue(completed.complete)
+            assertEquals(operation.inputs, completed.inputs)
+            assertEquals(f.request, completed.steps.single().productRequest)
+            restored.close {}
+            assertEquals(listOf("writer-check", "writer-open", "writer-io", "writer-close"), f.peer.calls.map { it.first })
+            assertContentEquals(raw, file.readBytes())
+            assertIs<StoreResult.Failure>(store.list(EditorDataDescriptors.shop))
+            assertFails { ManagedOfflineShopTransport(restored).execute(f.request) }
+        } finally { service.closeIo() }
+    }
+
+    @Test fun `復元lookupの拒否は元backupとmetadataを保持し編集へ戻さない`() {
+        for (code in listOf("WRITER_PENDING", "OWNER_MISMATCH", "STALE_LEASE", "STALE_GENERATION", "STALE_WRITER", "OPERATION_CONFLICT", "LEASE_EXPIRED"))
+            withFixture { f ->
+                f.pending("closed")
+                val file = f.session.workspace.resolve("host-original.json")
+                val raw = file.readBytes()
+                val pending = f.session.workspace.resolve("shop-pending.json").readBytes()
+                f.peer.calls.clear()
+                f.peer.failureAction = "writer-check"
+                f.peer.failure = SupervisorFailure(code, rejectedBeforeEffect = true)
+                assertEquals(code, assertFailsWith<SupervisorFailure> { restore(f.profile, file) { f.peer } }.code)
+                assertContentEquals(raw, file.readBytes())
+                assertContentEquals(pending, f.session.workspace.resolve("shop-pending.json").readBytes())
+                assertTrue(f.peer.calls.none { it.first == "writer-io" || it.first == "recover" || it.first == "lease-check" })
+            }
+    }
+
+    private fun restore(profile: ManagedProfile, file: java.io.File, connect: () -> SupervisorClient): ManagedSession {
+        return ManagedSession.restoreLookup(profile, file, connect)
+    }
+
+    @Test fun `新Editor接続は元文書領域だけをlookup専用で開き別backupを拒否する`() = withFixture { f ->
+        val pending = f.pending("closed")
+        val source = f.service.localService
+        val body = requireNotNull(pending.inputs.single().saved)
+        val input = assertIs<StoreResult.Success<LocalDocumentRecord>>(source.shops.updateLocalDocument("fixture.apple") {
+            it.copy(editing = body, saved = body, original = body)
+        }).value
+        val operation = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.publish(emptyMap(), emptyList(),
+            upload = pending.copy(inputs = listOf(SavedUploadDocument(input.key, input.revision, input.saved, false, emptyMap()))),
+            expectedUploadRevision = pending.revision)).value.uploads.single()
+        val sourceBackup = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(source.documents.read()).value
+        f.service.closeIo()
+        f.active = false
+        val root = f.session.workspace.parentFile.parentFile
+        val local = root.resolve("local").apply { mkdirs() }
+        val backup = ManagedLookupBackup(f.session.workspace.resolve("host-original.json"), root.resolve("documents"), local)
+        val raw = backup.original.readBytes()
+        val connection = ManagedEditorConnection(f.profile, lookupBackup = backup, lookupClient = { f.peer })
+        f.peer.calls.clear()
+        val service = connection.open()
+        try {
+            assertEquals(f.service.documentSource, service.documentSource)
+            assertEquals(operation, assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value.uploads.single())
+            assertEquals(listOf("writer-check", "writer-open"), f.peer.calls.map { it.first })
+            assertFalse(service.sourceStore.isWritable)
+            val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service.localService, service).readback(operation)).value
+            assertTrue(completed.complete)
+            assertEquals(operation.inputs, completed.inputs)
+            assertEquals(f.request, completed.steps.single().productRequest)
+            assertEquals(sourceBackup, assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.localService.documents.read()).value)
+        } finally { service.closeIo(); connection.close() }
+        val wrong = root.resolve("wrong-documents").apply { mkdirs() }
+        assertFails { ManagedEditorConnection(f.profile, lookupBackup = backup.copy(documents = wrong), lookupClient = { f.peer }).open() }
+        assertContentEquals(raw, backup.original.readBytes())
+    }
+
+    @Test fun `Pが別TOKENを拒否しcheckの別bindingも公開しない`() = withFixture { f ->
+        f.pending("closed")
+        val file = f.session.workspace.resolve("host-original.json")
+        val raw = file.readBytes()
+        f.peer.calls.clear()
+        assertEquals("STALE_LEASE", assertFailsWith<SupervisorFailure> {
+            restore(f.profile.copy(leaseId = "other-lease"), file) { f.peer }
+        }.code)
+        f.peer.bad = "binding"
+        assertFailsWith<IllegalArgumentException> { restore(f.profile, file) { f.peer } }
+        assertTrue(f.peer.calls.all { it.first == "writer-check" })
+        assertContentEquals(raw, file.readBytes())
+    }
+
+    @Test fun `改変metadataと別profileをP接続前に拒否する`() = withFixture { f ->
+        f.pending("closed")
+        val file = f.session.workspace.resolve("host-original.json")
+        val raw = file.readBytes()
+        val saved = Json.parseToJsonElement(raw.decodeToString()).jsonObject
+        for (field in listOf("sessionId", "requestJson", "requestBodySha256", "requestSha256", "binding")) {
+            val value = if (field == "binding") JsonObject(saved.getValue(field).jsonObject + ("worldUuid" to JsonPrimitive(UUID.randomUUID().toString())))
+                else JsonPrimitive(if (field == "sessionId") UUID.randomUUID().toString() else "changed")
+            file.writeText(JsonObject(saved + (field to value)).toString())
+            var connected = false
+            assertFailsWith<IllegalArgumentException> { restore(f.profile, file) { connected = true; f.peer } }
+            assertFalse(connected, field)
+        }
+        file.writeBytes(raw)
+        for (profile in listOf(f.profile.copy(instanceId = "other-instance"), f.profile.copy(epoch = 2),
+            f.profile.copy(fixedBinding = buildJsonObject { put("expectedGeneration", UUID.randomUUID().toString()) }),
+            f.profile.copy(target = (f.profile.target as ManagedTarget.Local).copy(root = file.toPath().toAbsolutePath())))) {
+            var connected = false
+            assertFailsWith<IllegalArgumentException> { restore(profile, file) { connected = true; f.peer } }
+            assertFalse(connected)
+        }
+        assertContentEquals(raw, file.readBytes())
+    }
+
+    @Test fun `再生成lookupの非COMPLETEは元台帳と方針とpendingを保持する`() {
+        for (outcome in PostgresOfflineLookupOutcome.entries.filter { it != PostgresOfflineLookupOutcome.COMPLETE }) withFixture { f ->
+            val operation = f.pending("closed")
+            val raw = f.session.workspace.resolve("host-original.json").readBytes()
+            val pending = f.session.workspace.resolve("shop-pending.json").readBytes()
+            f.service.closeIo()
+            val session = restore(f.profile, f.session.workspace.resolve("host-original.json")) { f.peer }
+            val root = f.session.workspace.parentFile.parentFile
+            val service = EditorDataService(ManagedEditorDataStore(session, ManagerCompatibility.Unchecked), root.resolve("autosave"), root.resolve("documents"), root.resolve("local"))
+            try {
+                f.peer.outcome = outcome
+                val result = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).readback(operation)).value
+                assertEquals(SavedUploadState.UNKNOWN, result.steps.single().state)
+                assertEquals(operation.inputs, result.inputs)
+                assertEquals(operation.steps.single().productRequest, result.steps.single().productRequest)
+                assertContentEquals(raw, f.session.workspace.resolve("host-original.json").readBytes())
+                assertContentEquals(pending, f.session.workspace.resolve("shop-pending.json").readBytes())
+            } finally { service.closeIo() }
+        }
+    }
+
+    internal fun restoredSsh(profile: ConnectionProfile, root: Path) {
+        val f = Fixture(root, false) { client -> ManagedTarget.Ssh(profile, "test-owner", client) }
+        try {
+            f.pending("closed")
+            f.service.closeIo()
+            f.peer.calls.clear()
+            val session = restore(f.profile, f.session.workspace.resolve("host-original.json")) { f.peer }
+            assertEquals(listOf("writer-open", "writer-check"), f.peer.calls.map { it.first })
+            assertEquals(JsonPrimitive("test-owner"), f.peer.calls.first().second["owner"])
+            assertFalse(f.peer.calls.first().second.containsKey("pid"))
+            val transport = ManagedOfflineShopTransport(session)
+            assertFalse(transport.canExecuteNew())
+            assertEquals(HostAdapterStatus.SUCCESS, transport.reconcile(f.request).status)
+            session.close {}
+            assertEquals(listOf("writer-open", "writer-check", "writer-io", "writer-close"), f.peer.calls.map { it.first })
+        } finally { f.service.closeIo() }
+    }
+
     @Test fun `各lookup接続状態でCOMPLETEだけを元product stepの証拠にし新Readを送らない`() {
         for (state in listOf("lookup", "unknown", "closed")) withFixture { f ->
             val operation = f.pending(state)
@@ -317,15 +481,15 @@ class ManagedOfflineReadbackTest {
         }
     }
 
-    private class Fixture(root: Path, sharedSsh: Boolean) {
+    private class Fixture(root: Path, sharedSsh: Boolean, target: ((SupervisorClient) -> ManagedTarget)? = null) {
         val peer = FakeP()
-        val profile = ManagedProfile(ManagedTarget.Local(root.resolve("supervisor"), root.resolve("python"), root.resolve("cli")),
+        val profile = ManagedProfile(target?.invoke(peer) ?: ManagedTarget.Local(root.resolve("supervisor"), root.resolve("python"), root.resolve("cli")),
             "persistent-01", "private-test-lease", 1, buildJsonObject {
                 put("expectedGeneration", peer.binding.generation); put("sessionId", peer.session)
             }, ManagedMode.OFFLINE_PG)
         val processes = mutableListOf<BridgeProcess>()
         private fun sshClient(): SupervisorClient = SshSupervisorClient(BridgeProcess(peer).also { processes += it })
-        private val client = if (sharedSsh) sshClient() else peer
+        private val client = if (sharedSsh) sshClient() else if (target != null) SupervisorClient(peer::request) else peer
         val lease = if (sharedSsh) ManagedLease(ManagedLease.Source.MANAGER, "test-owner", client,
             buildJsonObject {
                 put("instanceId", profile.instanceId); put("leaseId", profile.leaseId); put("epoch", profile.epoch)
@@ -459,10 +623,13 @@ class ManagedOfflineReadbackTest {
         private var resource = "OPEN"
         private var revision = 5L
         private var run = "a".repeat(64)
+        private var access = "edit"
         private val product = HostProductRead("fixture.apple", HostDefinition(UUID.randomUUID().toString(), purchasePrice = 10), "a".repeat(64), HostCurrentStock(7, 3))
 
         override fun request(command: String, payload: JsonObject, operationId: String): JsonObject {
             calls += command to payload
+            if (payload["leaseId"] != JsonPrimitive("private-test-lease"))
+                throw SupervisorFailure("STALE_LEASE", rejectedBeforeEffect = true)
             if (command == failureAction || command == "writer-io" &&
                 payload["request"]?.jsonObject?.get("action")?.jsonPrimitive?.content == failureAction)
                 throw requireNotNull(failure)
@@ -473,18 +640,17 @@ class ManagedOfflineReadbackTest {
             return when (command) {
                 "writer-open" -> {
                     val lookup = payload["intent"]?.jsonPrimitive?.content == "lookup"
+                    access = if (lookup) "lookup" else "edit"
                     buildJsonObject {
-                        put("context", buildJsonObject {
-                            put("writerMode", "offline-pg"); put("storageContractVersion", 2)
-                            put("instanceId", "persistent-01"); put("epoch", 1); put("generation", binding.generation)
-                            put("artifactId", "fixed-formal-host-040"); put("sessionId", session)
-                            put("binding", if (bad == "binding") JsonObject(vector.getValue("binding").jsonObject + ("worldIdentity" to JsonPrimitive("other"))) else vector.getValue("binding"))
-                            put("access", if (lookup) "lookup" else "edit"); put("resourceState", resource)
-                        })
+                        put("context", context())
                         if (lookup) put("originalOperationId", payload.getValue("originalOperationId"))
                         else addBody(this, "hostResponse", PostgresWriterCodec.encodeResponse(PostgresWriterResponse(status = PostgresWriterStatus.OPENED,
                             sessionUuid = session, runSha256 = run, stateRevision = revision)))
                     }
+                }
+                "writer-check" -> buildJsonObject {
+                    put("context", context()); put("gateState", "CLOSED"); put("pending", false)
+                    put("operationStatus", "UNKNOWN"); put("responseAvailable", false)
                 }
                 "writer-close" -> { onClose?.invoke(); resource = "CLOSED"; buildJsonObject { put("closed", true); put("resourceState", resource) } }
                 "writer-io" -> {
@@ -531,6 +697,14 @@ class ManagedOfflineReadbackTest {
                 }
                 else -> error("監視・FS・汎用APIへ迂回しました: $command")
             }
+        }
+
+        private fun context() = buildJsonObject {
+            put("writerMode", "offline-pg"); put("storageContractVersion", 2)
+            put("instanceId", "persistent-01"); put("epoch", 1); put("generation", binding.generation)
+            put("artifactId", "fixed-formal-host-040"); put("sessionId", session)
+            put("binding", if (bad == "binding") JsonObject(vector.getValue("binding").jsonObject + ("worldIdentity" to JsonPrimitive("other"))) else vector.getValue("binding"))
+            put("access", access); put("resourceState", resource)
         }
 
         private fun addBody(builder: JsonObjectBuilder, prefix: String, bytes: ByteArray, badHash: Boolean = false) {

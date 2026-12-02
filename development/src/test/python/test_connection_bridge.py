@@ -1,5 +1,6 @@
 """使い捨てprivate記録と合成lease-checkによるManager bridgeの契約試験。"""
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,57 @@ spec.loader.exec_module(bridge)
 
 
 class BridgeTests(unittest.TestCase):
+    def test_local_main_preserves_only_proven_pre_effect_flag(self):
+        self.request('journal', 'main-rejected', operation='stop', payload=self.token)
+        self.request('finish', 'main-rejected', result={})
+        path = self.directory / 'manager-operations/main-rejected.json'
+        record = json.loads(path.read_bytes())
+        record['profileHash'] = 'a' * 64
+        self.store._write(path, record, replace=True)
+        for command, code, rejected in [('lookup-token', 'PROFILE_CHANGED', True), ('unsupported', 'INVALID_INPUT', False)]:
+            request = dict(command=command, operationId='local-main', cli=self.profile['cli'], directory=str(self.directory),
+                           profileId=self.profile['profileId'], expectedProfile=self.profile, recordId='main-rejected')
+            data = io.BytesIO()
+            with io.TextIOWrapper(io.BytesIO(json.dumps(request).encode()), encoding='utf-8') as source, \
+                    io.TextIOWrapper(data, encoding='utf-8') as target:
+                with patch('sys.stdin', source), patch('sys.stdout', target): bridge.main()
+                target.flush()
+                error = json.loads(data.getvalue())['error']
+                self.assertEqual(code, error['code'])
+                self.assertEqual(rejected, error.get('rejectedBeforeEffect', False))
+
+    def test_lookup_token_uses_selected_private_record_without_lease_check_or_mutation(self):
+        self.request('journal', 'saved-stop', operation='stop', payload=self.token)
+        self.request('finish', 'saved-stop', result={'generation': 'generation-01'})
+        path = self.directory / 'manager-operations/saved-stop.json'
+        before = path.read_bytes()
+        with patch('dev_server.connection_profiles.local_request') as rpc:
+            result = self.request('lookup-token', recordId='saved-stop')
+            self.assertEqual(self.token, result['token'])
+            rpc.assert_not_called()
+        self.assertEqual(before, path.read_bytes())
+        record = json.loads(before)
+        record['profileHash'] = 'a' * 64
+        self.store._write(path, record, replace=True)
+        with self.assertRaises(RegistryError) as rejected: self.request('lookup-token', recordId='saved-stop')
+        self.assertEqual('PROFILE_CHANGED', rejected.exception.code)
+        self.assertTrue(rejected.exception.rejected_before_effect)
+
+    def test_lookup_token_rejects_unknown_and_wrong_record_and_uses_prepared_generation(self):
+        self.request('journal', 'prepared', operation='prepare', payload=dict(self.token, expectedGeneration=None))
+        path = self.directory / 'manager-operations/prepared.json'
+        with self.assertRaises(RegistryError): self.request('lookup-token', recordId='prepared')
+        self.request('finish', 'prepared', result={'generation': 'generation-02'})
+        self.assertEqual(dict(self.token, expectedGeneration='generation-02'), self.request('lookup-token', recordId='prepared')['token'])
+        before = path.read_bytes()
+        for change in ({'profileId': 'other'}, {'operationId': 'other'}, {'command': 'acquire'}, {'state': 'UNKNOWN'}):
+            record = dict(json.loads(before), **change)
+            self.store._write(path, record, replace=True)
+            with self.assertRaises(RegistryError) as rejected: self.request('lookup-token', recordId='prepared')
+            self.assertTrue(rejected.exception.rejected_before_effect)
+        path.write_bytes(before)
+        with self.assertRaises(RegistryError): self.request('lookup-token', recordId='../prepared')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="manager-196-", dir="/private/tmp" if sys.platform == "darwin" else None)
         self.addCleanup(self.temp.cleanup)

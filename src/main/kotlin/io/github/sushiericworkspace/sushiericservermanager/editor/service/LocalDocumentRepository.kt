@@ -5,6 +5,7 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.upload.SavedUp
 import io.github.sushiericworkspace.sushiericservermanager.editor.upload.savedUploadFingerprint
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreErrorCode
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreResult
+import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataStore
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -16,6 +17,18 @@ import java.nio.file.StandardOpenOption
 import java.util.UUID
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+
+/** 選択した共通文書領域に、接続の元商品要求とその保存元/宛先backupが残るかを読取専用で照合します。 */
+fun hasOriginalProductBackup(directory: File, store: EditorDataStore): Boolean {
+    val snapshot = (LocalDocumentRepository(directory, store.documentSource).read() as? StoreResult.Success)?.value ?: return false
+    return snapshot.uploads.any { operation ->
+        operation.steps.any { step -> step.productRequest?.let { store.canReconcileProduct(it, step.productBinding) } == true } &&
+            operation.inputs.all { input ->
+                val source = (LocalDocumentRepository(directory, input.key.source).read() as? StoreResult.Success)?.value
+                source?.documents?.any { it.key == input.key } == true
+            }
+    }
+}
 
 /** 型に変換できない入力はrawに保持し、保存済み側にも同じ文字列を残します。 */
 @Serializable
