@@ -168,7 +168,123 @@ class ManagedConnectionServiceTest {
         assertEquals(listOf("acquire", "prepare"), fixture.mutations())
     }
 
-    private class ButtonFixture(profile: ConnectionProfile) {
+    @Test fun `停止中準備は既存PG世代を別世代へ固定し起動せず返却する`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile).apply { generation = JsonPrimitive("saved-generation") }
+        try {
+            val preset = ManagedServerPreset("test-owner", "a".repeat(64), 1, "trial")
+            fixture.service.prepareStopped("persistent-01", preset, approved(profile))
+            assertEquals(listOf("acquire", "reset"), fixture.mutations())
+            val lease = fixture.service.lease!!
+            val generation = lease.token.getValue("expectedGeneration")
+            assertEquals(fixture.generation, generation)
+            fixture.service.prepareStopped("persistent-01", preset, approved(profile))
+            assertEquals(listOf("acquire", "reset"), fixture.mutations())
+            assertSame(lease, fixture.service.connect("persistent-01", null, ManagedMode.OFFLINE_PG))
+            fixture.service.releaseStopped("persistent-01")
+            assertEquals(ManagedLease.State.RELEASED, lease.state)
+            assertEquals(listOf("acquire", "reset", "release"), fixture.mutations())
+            val release = fixture.commands.single { it.first == "release" }.second
+            assertEquals(setOf("instanceId", "leaseId", "epoch", "expectedGeneration"), release.keys)
+            assertEquals(generation, release["expectedGeneration"])
+            assertEquals("test-owner", fixture.commands.last { it.first == "lease-check" }.second["owner"]?.jsonPrimitive?.content)
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    @Test fun `未準備取消は同じ貸出だけを返しRUNNINGと未解決writerは送信前に止める`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile).apply { generation = JsonPrimitive("saved-generation") }
+        val lease = fixture.service.borrow("persistent-01", "test-owner")
+        try {
+            fixture.state = "RUNNING"
+            assertFailsWith<IllegalStateException> { fixture.service.releaseStopped("persistent-01") }
+            assertFalse(fixture.mutations().contains("release"))
+            fixture.state = "LEASED_STOPPED"
+            fixture.service.releaseStopped("persistent-01")
+            assertEquals(listOf("acquire", "release"), fixture.mutations())
+            assertFalse(fixture.bound)
+        } finally { lease.abort() }
+    }
+
+    @Test fun `停止中準備の入力不備と別ownerは借用前拒否し準備応答喪失は取り直さない`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile).apply { generation = JsonPrimitive("saved-generation") }
+        assertFailsWith<IllegalArgumentException> {
+            fixture.service.prepareStopped("persistent-01", ManagedServerPreset("test-owner", "a".repeat(64), 1, ""), approved(profile))
+        }
+        assertTrue(fixture.mutations().isEmpty())
+        fixture.failPrepare = true
+        try {
+            assertFailsWith<SupervisorFailure> {
+                fixture.service.prepareStopped("persistent-01", ManagedServerPreset("test-owner", "a".repeat(64), 1, "trial"), approved(profile))
+            }
+            assertEquals(ManagedLease.State.UNKNOWN, fixture.service.lease!!.state)
+            assertFailsWith<IllegalStateException> { fixture.service.releaseStopped("persistent-01") }
+            assertEquals(listOf("acquire", "reset"), fixture.mutations())
+            assertTrue(ConnectionProfile.load(profile.file).pendingManagerOperation)
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    @Test fun `停止中PGは承認済み固定generationと割当IDを渡しNEW_GAMEからH編集を開始しない`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile)
+        val selected = ManagedPreparation.load(profile, profile.file.parent.parent.resolve("new-request.json"), "persistent-01")
+        try {
+            fixture.service.borrow("persistent-01", "test-owner")
+            fixture.service.prepareStopped("persistent-01", ManagedServerPreset("test-owner", "a".repeat(64), 7, ""), selected)
+            val request = fixture.commands.single { it.first == "prepare" }.second
+            assertEquals("11111111-1111-4111-8111-111111111111", request["generationId"]?.jsonPrimitive?.content)
+            assertEquals("22222222-2222-4222-8222-222222222222", request["allocationOperationId"]?.jsonPrimitive?.content)
+            assertEquals(7, request["seed"]?.jsonPrimitive?.int)
+            assertFalse(fixture.service.lease!!.offlineEditCandidate)
+            fixture.service.instances()
+            assertFailsWith<IllegalStateException> { fixture.service.connect("persistent-01", null, ManagedMode.OFFLINE_PG) }
+            fixture.service.releaseStopped("persistent-01")
+            assertEquals(listOf("acquire", "prepare", "release"), fixture.mutations())
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    @Test fun `正式snapshot復元は固定世代を送り入力改変とartifact不一致は借用前に止める`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile)
+        val selected = approved(profile)
+        assertFailsWith<IllegalArgumentException> {
+            fixture.service.prepareStopped("persistent-01", ManagedServerPreset("test-owner", "b".repeat(64), 1, ""), selected, "saved-source")
+        }
+        assertTrue(fixture.mutations().isEmpty())
+        val path = profile.file.parent.parent.resolve("restore-request.json").toFile()
+        val raw = path.readText()
+        path.writeText(raw.replace("\"purpose\": \"RESTORE_EMPTY\"", "\"purpose\": \"NEW_GAME\"").replace("\"snapshotSha256\": \"" + "f".repeat(64) + "\"", "\"snapshotSha256\": null"))
+        assertFails { fixture.service.prepareStopped("persistent-01", ManagedServerPreset("test-owner", "a".repeat(64), 1, ""), selected, "saved-source") }
+        assertTrue(fixture.mutations().isEmpty())
+        path.writeText(raw)
+        try {
+            fixture.service.prepareStopped("persistent-01", ManagedServerPreset("test-owner", "a".repeat(64), 1, ""), selected, "saved-source")
+            val request = fixture.commands.single { it.first == "restore" }.second
+            assertEquals("saved-source", request["snapshotId"]?.jsonPrimitive?.content)
+            assertEquals(selected.generation, request["generationId"]?.jsonPrimitive?.content)
+            assertFalse(request.containsKey("allocationOperationId"))
+            assertFalse(request.containsKey("templateId"))
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    @Test fun `NEW_GAMEの初回操作は正式割当を待つ借用だけとし未準備のまま取消できる`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile)
+        val selected = ManagedPreparation.load(profile, profile.file.parent.parent.resolve("new-request.json"), "persistent-01")
+        try {
+            fixture.service.prepareStopped("persistent-01", ManagedServerPreset("test-owner", "a".repeat(64), 7, ""), selected)
+            assertEquals(listOf("acquire"), fixture.mutations())
+            assertFailsWith<IllegalStateException> {
+                fixture.service.start("persistent-01", ManagedServerPreset("test-owner", "a".repeat(64), 7, "trial"))
+            }
+            assertFailsWith<IllegalStateException> {
+                fixture.service.reset("persistent-01", ManagedServerPreset("test-owner", "a".repeat(64), 7, "trial"))
+            }
+            assertEquals(listOf("acquire"), fixture.mutations())
+            assertFalse(fixture.bound)
+            assertEquals(JsonNull, fixture.service.lease!!.token["expectedGeneration"])
+            fixture.service.releaseStopped("persistent-01")
+            assertEquals(listOf("acquire", "release"), fixture.mutations())
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    /** Managerの送信順と応答処理だけを検査します。PGの採用証明は実P受入で別に確認します。 */
+    internal class ButtonFixture(profile: ConnectionProfile) {
         var state = "AVAILABLE"
         var generation: JsonElement = JsonNull
         var bound = false
@@ -181,13 +297,14 @@ class ManagedConnectionServiceTest {
             when (command) {
                 "list" -> buildJsonObject { putJsonArray("instances") { add(buildJsonObject {
                     put("instanceId", "persistent-01"); put("state", state); put("generation", generation)
+                    put("generationBound", bound)
                     put("owner", if (state == "AVAILABLE") JsonNull else JsonPrimitive("test-owner")); put("leaseExpired", false)
                 }) } }
                 "acquire" -> { state = "LEASED_STOPPED"; buildJsonObject {
                     put("instanceId", "persistent-01"); put("leaseId", "test-private-lease"); put("epoch", 1)
                     put("generation", generation); put("expiresAt", expires); put("generationBound", false)
                 } }
-                "prepare", "reset" -> {
+                "prepare", "reset", "restore" -> {
                     if (failPrepare) throw SupervisorFailure("RESULT_UNKNOWN")
                     generation = payload.getValue("generationId"); bound = true; state = "READY"
                     buildJsonObject { put("instanceId", "persistent-01"); put("generation", generation); put("prepared", true) }
@@ -197,6 +314,7 @@ class ManagedConnectionServiceTest {
                     put("generation", generation); put("generationBound", bound); put("expiresAt", expires); put("state", state)
                     put("runId", "test-run"); put("nonce", "test-nonce"); putJsonArray("writerSessions") {}
                 }
+                "release" -> { check(state in setOf("READY", "LEASED_STOPPED")); state = "AVAILABLE"; buildJsonObject { put("instanceId", "persistent-01"); put("epoch", 1); put("released", true) } }
                 "start" -> { state = "RUNNING"; buildJsonObject {
                     put("instanceId", "persistent-01"); put("generation", generation); put("running", true)
                 } }
@@ -209,28 +327,45 @@ class ManagedConnectionServiceTest {
         })
     }
 
-    private fun withFixture(test: (ConnectionProfile, Path) -> Unit) {
-        val python = System.getenv("MANAGED_PYTHON")
-        val contract = System.getenv("MANAGED_CONTRACT_DIRECTORY")
-        assumeTrue(python != null && contract != null, "正本Python 3.12の検証環境を指定してください")
-        val root = createTempDirectory("manager-profile-").toRealPath()
-        try {
-            val script = """
-                import json, socket, sys
-                from pathlib import Path
-                sys.path.insert(0, str(Path(sys.argv[1]) / "scripts"))
-                from dev_server.connection_profiles import ConnectionStore
-                root = Path(sys.argv[2])
-                profile = {"version":1,"profileId":"test","displayName":"試験","transport":"local",
-                  "targetOs":"windows" if sys.platform == "win32" else "macos","host":socket.gethostname(),
-                  "managementRoot":str(root / "fake-root"),"python":sys.executable,"cli":str(Path(sys.argv[1]) / "scripts/dev-server.py"),
-                  "instances":[{"instanceId":"persistent-01","displayName":"試験1"}],"approval":{"operator":"test-owner","reference":"合成監督のみ"}}
-                ConnectionStore(root / "private").save_profile(profile)
-            """.trimIndent()
-            val scriptFile = root.resolve("fixture.py").toFile().apply { writeText(script, Charsets.UTF_8) }
-            val process = ProcessBuilder(python!!, "-B", scriptFile.absolutePath, contract!!, root.toString()).inheritIO().start()
-            assertEquals(0, process.waitFor())
-            test(ConnectionProfile.load(root.resolve("private/profiles/test.json")), root)
-        } finally { root.toFile().deleteRecursively() }
+    private fun approved(profile: ConnectionProfile) = ManagedPreparation.load(profile,
+        profile.file.parent.parent.resolve("restore-request.json"), "persistent-01")
+
+    companion object {
+        internal fun withFixture(test: (ConnectionProfile, Path) -> Unit) {
+            val python = System.getenv("MANAGED_PYTHON")
+            val contract = System.getenv("MANAGED_CONTRACT_DIRECTORY")
+            assumeTrue(python != null && contract != null, "正本Python 3.12の検証環境を指定してください")
+            val root = createTempDirectory("manager-profile-").toRealPath()
+            try {
+                val script = """
+                    import json, socket, sys
+                    from pathlib import Path
+                    sys.path.insert(0, str(Path(sys.argv[1]) / "scripts"))
+                    from dev_server.connection_profiles import ConnectionStore
+                    root = Path(sys.argv[2])
+                    profile = {"version":1,"profileId":"test","displayName":"試験","transport":"local",
+                      "targetOs":"windows" if sys.platform == "win32" else "macos","host":socket.gethostname(),
+                      "managementRoot":str(root / "fake-root"),"python":sys.executable,"cli":str(Path(sys.argv[1]) / "scripts/dev-server.py"),
+                      "instances":[{"instanceId":"persistent-01","displayName":"試験1"}],"approval":{"operator":"test-owner","reference":"合成監督のみ"}}
+                    ConnectionStore(root / "private").save_profile(profile)
+                    from dev_server import storage
+                    generation = "11111111-1111-4111-8111-111111111111"
+                    request = dict(format=1, purpose="RESTORE_EMPTY", operationId="22222222-2222-4222-8222-222222222222",
+                        target=dict(deploymentUuid="33333333-3333-4333-8333-333333333333",
+                            databaseUuid="44444444-4444-4444-8444-444444444444", worldUuid="55555555-5555-4555-8555-555555555555",
+                            generation=generation), snapshotSha256="f"*64, databaseName="test_db", ownerRole="test_owner",
+                        maintenanceRole="test_maintenance", runtimeRole="test_game",
+                        worldRoot=str(root / "fake-root/instances/persistent-01/generations" / generation / "world"),
+                        ownershipDirectory=str(root / "ownership"), artifactId="a"*64)
+                    storage.write(root / "private/restore-request.json", json.dumps(request).encode())
+                    request.update(purpose="NEW_GAME", snapshotSha256=None)
+                    storage.write(root / "private/new-request.json", json.dumps(request).encode())
+                """.trimIndent()
+                val scriptFile = root.resolve("fixture.py").toFile().apply { writeText(script, Charsets.UTF_8) }
+                val process = ProcessBuilder(python!!, "-B", scriptFile.absolutePath, contract!!, root.toString()).inheritIO().start()
+                assertEquals(0, process.waitFor())
+                test(ConnectionProfile.load(root.resolve("private/profiles/test.json")), root)
+            } finally { root.toFile().deleteRecursively() }
+        }
     }
 }

@@ -25,7 +25,7 @@ class CliSupervisorClient(private val root: Path, private val python: Path, priv
 
 internal fun invokePython(python: Path, arguments: List<String>, payload: JsonObject, operation: String,
                           timeoutSeconds: Int = 20, privateRead: Boolean = false): JsonObject {
-    require(!privateRead || payload["command"] == JsonPrimitive("lookup-token"))
+    require(!privateRead || payload["command"]?.jsonPrimitive?.content in setOf("lookup-token", "preparation-input"))
     val text = payload.toString().toByteArray(Charsets.UTF_8)
     if (text.size > CliSupervisorClient.IPC_LIMIT) throw SupervisorFailure("MESSAGE_TOO_LARGE", rejectedBeforeEffect = true)
     val process = try {

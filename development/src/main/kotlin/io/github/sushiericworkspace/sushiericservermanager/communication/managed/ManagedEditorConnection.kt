@@ -18,11 +18,13 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
     private val lookupBackup: ManagedLookupBackup? = null,
     private val lookupClient: () -> SupervisorClient = { profile.freshClient() }) : EditorConnection {
     private var session: ManagedSession? = null
+    private var offlineOpenFailed = false
     override val contextName = "管理：${profile.target.description} / ${profile.instanceId}" + (lease?.let { " / " + it.responsibility } ?: "")
     override var compatibility: ManagerCompatibility = ManagerCompatibility.Unchecked
         private set
 
     override fun open(): EditorDataService {
+        check(!offlineOpenFailed) { "結果不明の停止中PG接続は再利用できません。" }
         lookupBackup?.let { backup ->
             require(backup.documents.isDirectory && backup.local.isDirectory)
             val active = ManagedSession.restoreLookup(profile, backup.original, lookupClient)
@@ -37,7 +39,14 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
             return EditorDataService(store, active.autoSaveDirectory, documentDirectory = backup.documents,
                 localDirectory = backup.local, legacyAutoSaveRoots = emptyList())
         }
-        val active = ManagedSession.open(profile, FilePath.dataDirectory().toPath(), admissionGuard = { lease?.ensureActive() }, onUnknown = { lease?.holdUnknown() })
+        val active = try {
+            ManagedSession.open(profile, FilePath.dataDirectory().toPath(),
+                admissionGuard = { lease?.ensureActive() }, onUnknown = { lease?.holdUnknown() })
+        } catch (error: Exception) {
+            if (profile.mode == ManagedMode.OFFLINE_PG && (error !is SupervisorFailure || !error.rejectedBeforeEffect))
+                offlineOpenFailed = true
+            throw error
+        }
         session = active
         lease?.watchFailure { active.holdUnknown() }
         compatibility = try {
@@ -60,8 +69,9 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
     }
 
     override fun close() {
+        check(!offlineOpenFailed) { "停止中PG接続の終了を確認できません。記録を保全してください。" }
         session?.close { if (profile.mode == ManagedMode.RUNNING) EditorSession.managementClient.disconnect() }
-        lease?.writerClosed()
+        lease?.writerClosed(session?.offline?.hasUnresolvedOriginal == true)
     }
 
     override fun abort() { session?.holdUnknown(); lease?.abort() }

@@ -124,9 +124,114 @@ class ManagedLeaseTest {
         } finally { lease.abort(); storage.toFile().deleteRecursively() }
     }
 
+    @Test fun `返却の別枠別epochとdryRun応答を成功にせず元TOKENを保全する`() {
+        for (response in listOf(
+            buildJsonObject { put("instanceId", "another"); put("epoch", 1); put("released", true) },
+            buildJsonObject { put("instanceId", "persistent-01"); put("epoch", 2); put("released", true) },
+            buildJsonObject { put("wouldExecute", "release") }
+        )) {
+            val token = buildJsonObject {
+                put("instanceId", "persistent-01"); put("leaseId", "secret")
+                put("epoch", 1); put("expectedGeneration", "generation-1")
+            }
+            val completed = mutableListOf<JsonObject>()
+            val lease = ManagedLease(ManagedLease.Source.MANAGER, "test-owner",
+                SupervisorClient { _, payload, _ -> assertEquals(token, payload); response },
+                token, 300.0, null, { _, _, _, result -> if (result != null) completed += result }, { 100.0 })
+            try {
+                assertFailsWith<IllegalStateException> { lease.release() }
+                assertEquals(ManagedLease.State.UNKNOWN, lease.state)
+                assertEquals(token, lease.token)
+                assertTrue(completed.isEmpty())
+            } finally { lease.abort() }
+        }
+    }
+
+    @Test fun `元Edit未解決のwriter終了と再通知では返却権限を戻さない`() {
+        val fixture = Fixture()
+        val lease = fixture.lease(ManagedLease.Source.MANAGER)
+        try {
+            lease.writerClosed(unresolved = true)
+            lease.writerClosed()
+            assertFalse(lease.canRelease)
+            assertFailsWith<IllegalStateException> { lease.release() }
+            assertTrue(fixture.commands.isEmpty())
+            assertTrue(fixture.journal.isEmpty())
+            assertEquals(ManagedLease.State.ACTIVE, lease.state)
+        } finally { lease.abort() }
+    }
+
+    @Test fun `NEW_GAME制限はrefreshで消さず正式な別世代準備だけで更新する`() {
+        val fixture = Fixture()
+        val lease = fixture.lease(ManagedLease.Source.MANAGER)
+        try {
+            lease.prepareGeneration("prepare", buildJsonObject { put("generationId", "generation-1") })
+            assertFalse(lease.offlineEditCandidate)
+            lease.checkLease()
+            lease.tick()
+            assertFalse(lease.offlineEditCandidate)
+            lease.prepareGeneration("reset", buildJsonObject { put("generationId", "generation-2") })
+            assertTrue(lease.offlineEditCandidate)
+            assertEquals("generation-2", lease.token["expectedGeneration"]?.jsonPrimitive?.content)
+            assertFalse(fixture.commands.any { it.first == "start" || it.first == "stop" || it.first.startsWith("writer-") })
+        } finally { lease.abort() }
+    }
+
+    @Test fun `返却拒否のcodeと元TOKENを保持し再送もjournal完了もしない`() {
+        for (code in listOf("STALE_LEASE", "STALE_GENERATION", "OWNER_MISMATCH", "LEASE_EXPIRED", "RECOVERY_REQUIRED",
+            "NOT_STOPPED", "PROOF_REQUIRED", "BUSY", "WRITER_PENDING", "PROCESS_MISMATCH", "PROCESS_UNVERIFIED",
+            "OPERATION_CONFLICT", "INVALID_STATE", "DB_FAILURE", "LOCK_BUSY", "RESULT_UNKNOWN")) {
+            val fixture = Fixture().apply { failureCode = code }
+            val lease = fixture.lease(ManagedLease.Source.MANAGER)
+            val original = lease.token
+            try {
+                assertEquals(code, assertFailsWith<SupervisorFailure> { lease.release() }.code)
+                assertEquals(ManagedLease.State.UNKNOWN, lease.state)
+                assertEquals(original, lease.token)
+                assertFailsWith<IllegalStateException> { lease.release() }
+                assertEquals(listOf("release"), fixture.commands.map { it.first })
+                assertEquals(listOf(false), fixture.journal.map { it.second })
+            } finally { lease.abort() }
+        }
+    }
+
+    @Test fun `返却応答後のprivate記録失敗でも貸出を解放済みにしない`() {
+        val fixture = Fixture().apply { failFinish = true }
+        val lease = fixture.lease(ManagedLease.Source.MANAGER)
+        assertFailsWith<IllegalStateException> { lease.release() }
+        assertEquals(ManagedLease.State.UNKNOWN, lease.state)
+        assertEquals(fixture.token, lease.token)
+        assertFailsWith<IllegalStateException> { lease.tick() }
+    }
+
+    @Test fun `停止中writerのopen結果不明は未生成connectionのcloseで終了済みにしない`() =
+        ManagedConnectionServiceTest.withFixture { profile, root ->
+            val fixture = Fixture().apply { checked = JsonObject(checked + ("state" to JsonPrimitive("READY"))) }
+            val lease = fixture.lease(ManagedLease.Source.MANAGER)
+            val fake = root.resolve("unknown-cli.py").toFile().apply {
+                writeText("""
+                    import json, sys
+                    operation = sys.argv[sys.argv.index("--operation-id") + 1]
+                    sys.stdin.buffer.read()
+                    print(json.dumps(dict(ok=False, operationId=operation, error=dict(code="RESULT_UNKNOWN"))))
+                """.trimIndent())
+            }
+            val selected = lease.connectionProfile(profile, ManagedMode.OFFLINE_PG).copy(
+                target = ManagedTarget.Local(profile.root, profile.python, fake.toPath()))
+            val connection = ManagedEditorConnection(selected, lease)
+            try {
+                assertFailsWith<SupervisorFailure> { connection.open() }
+                assertFailsWith<IllegalStateException> { connection.close() }
+                assertFalse(lease.canRelease)
+                assertFalse(fixture.commands.any { it.first == "release" })
+            } finally { lease.abort() }
+        }
+
     private class Fixture {
         var now = 100.0
         var fail = false
+        var failureCode: String? = null
+        var failFinish = false
         val commands = mutableListOf<Pair<String, JsonObject>>()
         val journal = mutableListOf<Pair<String, Boolean>>()
         val token = buildJsonObject { put("instanceId", "persistent-01"); put("leaseId", "lease-secret"); put("epoch", 1); put("expectedGeneration", "generation-1") }
@@ -139,9 +244,10 @@ class ManagedLeaseTest {
         fun lease(source: ManagedLease.Source) = ManagedLease(source, "test-owner", SupervisorClient { command, payload, _ ->
             commands += command to payload
             if (fail) throw SupervisorFailure("RESULT_UNKNOWN")
-            if (command == "reset") buildJsonObject { put("instanceId", "persistent-01"); put("generation", payload.getValue("generationId")); put("prepared", true) }
-            else if (command == "lease-check") checked else buildJsonObject { put("instanceId", "persistent-01"); put("expiresAt", 400.0); put("released", true) }
+            failureCode?.let { throw SupervisorFailure(it) }
+            if (command in setOf("reset", "prepare")) buildJsonObject { put("instanceId", "persistent-01"); put("generation", payload.getValue("generationId")); put("prepared", true) }
+            else if (command == "lease-check") checked else buildJsonObject { put("instanceId", "persistent-01"); put("expiresAt", 400.0); put("epoch", 1); put("released", true) }
         }, token, 300.0, if (source == ManagedLease.Source.HANDOFF) binding else null,
-            { _, _, operation, result -> journal += operation to (result != null) }, { now })
+            { _, _, operation, result -> check(!failFinish || result == null); journal += operation to (result != null) }, { now })
     }
 }

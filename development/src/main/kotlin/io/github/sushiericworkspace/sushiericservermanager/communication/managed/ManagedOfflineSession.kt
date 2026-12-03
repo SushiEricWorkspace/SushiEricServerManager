@@ -34,6 +34,7 @@ internal class ManagedOfflineSession(
     private var runSha256 = ""
     private var revision = 0L
     @Volatile private var unresolved = false
+    internal val hasUnresolvedOriginal: Boolean get() = unresolved || workspace.resolve("shop-pending.json").exists()
     @Volatile private var original: JsonObject? = null
     @Volatile private var complete: HostAdapterRequest? = null
     val sessionId get() = token.getValue("sessionId").jsonPrimitive.content
@@ -266,7 +267,8 @@ internal class ManagedOfflineSession(
             if (resourceState != "CLOSED") resourceState = "CLOSING"
             try {
                 val result = rpc("writer-close", buildJsonObject { put("drained", true); put("disconnected", true) })
-                check(result["closed"] == JsonPrimitive(true) && result["resourceState"] == JsonPrimitive("CLOSED"))
+                check(result["closed"] == JsonPrimitive(true) && result["resourceState"] == JsonPrimitive("CLOSED")
+                    && result["gateState"] == JsonPrimitive("CLOSED"))
                 resourceState = "CLOSED"
                 writerClosed = true
             } catch (error: Exception) {

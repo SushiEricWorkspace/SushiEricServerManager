@@ -30,14 +30,14 @@ class ConnectionProfile private constructor(val file: Path, val json: JsonObject
     }
 
     internal fun bridge(command: String, payload: JsonObject = buildJsonObject {}, operation: String = operationId()): JsonObject {
-        if (ssh && command != "lookup-token") return client().request(command, payload, operation)
+        if (ssh && command !in setOf("lookup-token", "preparation-input")) return client().request(command, payload, operation)
         val input = JsonObject(configuration + payload + mapOf("command" to JsonPrimitive(command), "operationId" to JsonPrimitive(operation)))
         val resource = ConnectionProfile::class.java.getResourceAsStream("/managed/connection-bridge.py")!!.use { it.readBytes() }
         val script = Files.createTempFile("manager-profile-", ".py")
         return try {
             Files.write(script, resource)
             invokePython(if (ssh) tools!!.python else python, listOf(script.toString()), input, operation,
-                privateRead = command == "lookup-token")
+                privateRead = command in setOf("lookup-token", "preparation-input"))
         } finally { Files.deleteIfExists(script) }
     }
 

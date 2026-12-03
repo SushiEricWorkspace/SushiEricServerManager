@@ -20,6 +20,12 @@ class ManagedLease internal constructor(
         private set
     private val scheduler = Executors.newSingleThreadScheduledExecutor { Thread(it, "managed-lease-watch").apply { isDaemon = true } }
     private var connectionTaken = false
+    private var unresolvedOriginal = false
+    private var newGameGeneration: JsonElement? = null
+    /** 既知のNEW_GAMEを除外する表示用候補判定。正式P/H admissionは別に必要です。 */
+    val offlineEditCandidate: Boolean get() = newGameGeneration == null || newGameGeneration != token["expectedGeneration"]
+    /** 接続と元要求が解決済みの返却候補。期限・owner・PG証明は送信時に別途照合します。 */
+    val canRelease: Boolean @Synchronized get() = state == State.ACTIVE && !connectionTaken && !unresolvedOriginal
     private var onFailure: () -> Unit = {}
     val instanceId = token.getValue("instanceId").jsonPrimitive.content
     val responsibility: String get() = if (source == Source.MANAGER)
@@ -70,6 +76,8 @@ class ManagedLease internal constructor(
     /** RUNNINGかつ固定世代の正規lease-checkからwriterの識別を作ります。 */
     @Synchronized fun connectionProfile(profile: ConnectionProfile, mode: ManagedMode = ManagedMode.RUNNING): ManagedProfile {
         check(source == Source.MANAGER || !connectionTaken) { "引継ぎsessionは一度だけ使用できます。" }
+        check(mode != ManagedMode.OFFLINE_PG || !connectionTaken && !unresolvedOriginal) { "元保存とwriterの終了を確認してください。" }
+        check(mode != ManagedMode.OFFLINE_PG || offlineEditCandidate) { "新規ゲームの準備直後は停止中PG編集できません。正式な保存済み世代が必要です。" }
         val checked = checkLease()
         check(checked["state"]?.jsonPrimitive?.content in
             (if (mode == ManagedMode.OFFLINE_PG) setOf("READY", "LEASED_STOPPED") else setOf("RUNNING")) &&
@@ -89,7 +97,8 @@ class ManagedLease internal constructor(
     }
 
     /** 引継ぎwriterが正常終了した後だけ接続権を終了します。貸出のreleaseではありません。 */
-    @Synchronized fun writerClosed() {
+    @Synchronized fun writerClosed(unresolved: Boolean = false) {
+        unresolvedOriginal = unresolvedOriginal || unresolved
         onFailure = {}
         connectionTaken = false
         if (source == Source.HANDOFF && state == State.ACTIVE) { state = State.DETACHED; scheduler.shutdown() }
@@ -107,7 +116,7 @@ class ManagedLease internal constructor(
     @Synchronized fun prepareGeneration(command: String, options: JsonObject) {
         require(source == Source.MANAGER && command in setOf("prepare", "reset", "restore"))
         ensureActive()
-        check(!connectionTaken) { "writerを終了してから世代を準備してください。" }
+        check(!connectionTaken && !unresolvedOriginal) { "writerを終了してから世代を準備してください。" }
         val payload = JsonObject(token + options)
         val operation = operationId()
         try {
@@ -117,13 +126,14 @@ class ManagedLease internal constructor(
                 && response["generation"] == options["generationId"])
             journal(command, payload, operation, response)
             token = JsonObject(token + ("expectedGeneration" to response.getValue("generation")))
+            newGameGeneration = if (command == "prepare") response.getValue("generation") else null
         } catch (error: Exception) { holdUnknown(); throw error }
     }
     /** Manager取得分の起動・正常停止だけを明示実行します。writerを終了してからstopを選びます。 */
     @Synchronized fun runtime(command: String) {
         require(source == Source.MANAGER && command in setOf("start", "stop"))
         ensureActive()
-        check(!connectionTaken) { "writerを終了してから起動・停止してください。" }
+        check(!connectionTaken && !unresolvedOriginal) { "writerを終了してから起動・停止してください。" }
         val checked = checkLease()
         check(checked["generationBound"]?.jsonPrimitive?.boolean == true)
         val payload = JsonObject(token + ("timeoutSeconds" to JsonPrimitive(120)))
@@ -136,6 +146,7 @@ class ManagedLease internal constructor(
             else check(response["runtimeStopped"]?.jsonPrimitive?.boolean == true && response["modSaveCompleted"]?.jsonPrimitive?.boolean == true
                 && response["jvmAndChildrenExited"]?.jsonPrimitive?.boolean == true && response["exitCode"]?.jsonPrimitive?.int == 0)
             journal(command, payload, operation, response)
+            if (command == "stop") newGameGeneration = null
         } catch (error: Exception) { holdUnknown(); throw error }
     }
 
@@ -143,12 +154,13 @@ class ManagedLease internal constructor(
     @Synchronized fun release() {
         require(source == Source.MANAGER)
         ensureActive()
-        check(!connectionTaken) { "writerを終了してから返却してください。" }
+        check(!connectionTaken && !unresolvedOriginal) { "writerを終了してから返却してください。" }
         val operation = operationId()
         try {
             journal("release", token, operation, null)
             val response = client.request("release", token, operation)
-            check(response["released"]?.jsonPrimitive?.boolean == true)
+            check(response["released"]?.jsonPrimitive?.boolean == true && response["instanceId"] == token["instanceId"]
+                && response["epoch"] == token["epoch"])
             journal("release", token, operation, response)
             state = State.RELEASED
             scheduler.shutdown()
