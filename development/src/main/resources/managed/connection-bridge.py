@@ -25,8 +25,8 @@ def execute(request, *, lease_check=None):
     try:
         return _execute(request, lease_check=lease_check)
     except Exception as error:
-        # この入口のlookup-tokenはprivate読取だけで、P通信・貸出更新を行わない。
-        if request.get("command") == "lookup-token": error.rejected_before_effect = True
+        # これらはprivate読取だけで、P通信・貸出更新を行わない。
+        if request.get("command") in {"lookup-token", "preparation-input"}: error.rejected_before_effect = True
         raise
 
 
@@ -49,7 +49,7 @@ def _execute(request, *, lease_check=None):
         require(Path(profile["python"]).resolve() == Path(sys.executable).resolve() and Path(profile["cli"]).resolve() == cli.resolve(),
                 "PROFILE_CHANGED", "PythonまたはCLIが一致しません")
     else:
-        require(lease_check is not None or request.get("command") == "lookup-token", "UNAVAILABLE", "SSH仲介の検査が必要です")
+        require(lease_check is not None or request.get("command") in {"lookup-token", "preparation-input"}, "UNAVAILABLE", "SSH仲介の検査が必要です")
     command = request["command"]
     def pending_manager_operations():
         directory = store.directory / "manager-operations"
@@ -73,6 +73,49 @@ def _execute(request, *, lease_check=None):
     if command == "profile":
         with build_lock(store.directory / "handoffs.lock"):
             return {"profile": profile, "pendingManagerOperation": pending_manager_operations()}
+    if command == "preparation-input":
+        from pathlib import PureWindowsPath, PurePosixPath
+        from dev_server.build_inputs import digest
+        from dev_server.postgresql_capacity import validate_operation
+        from dev_server.postgresql_context import fields
+        try:
+            instance = identifier(request["instanceId"], "instanceId")
+            require(any(row["instanceId"] == instance for row in profile["instances"]),
+                    "INVALID_INPUT", "登録済みの枠を選択してください")
+            path = Path(request["record"])
+            require(path.is_absolute(), "INVALID_INPUT", "承認記録を明示選択してください")
+            require_private(path)
+            before = path.stat()
+            require(path.is_file() and before.st_nlink == 1 and 0 < before.st_size <= 65536,
+                    "INVALID_INPUT", "独立した承認記録が必要です")
+            with path.open("rb") as source: raw = source.read(65537)
+            require_private(path)
+            after = path.stat()
+            require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                    == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) and len(raw) <= 65536,
+                    "INPUT_CHANGED", "選択中に承認記録が変わりました")
+            value = decode(raw)
+            fields(value, {"format", "purpose", "operationId", "target", "snapshotSha256", "databaseName",
+                           "ownerRole", "maintenanceRole", "runtimeRole", "worldRoot", "ownershipDirectory", "artifactId"})
+            require(type(value["format"]) is int and value["format"] == 1, "INVALID_INPUT", "未知の割当要求形式です")
+            metadata = {key: value[key] for key in ("purpose", "operationId", "target", "snapshotSha256")}
+            metadata["requestSha256"] = digest(raw)
+            validate_operation(metadata)
+            require(value["purpose"] in {"NEW_GAME", "RESTORE_EMPTY"}, "INVALID_INPUT", "準備用途が一致しません")
+            artifact = value["artifactId"]
+            require(type(artifact) is str and len(artifact) == 64 and all(c in "0123456789abcdef" for c in artifact),
+                    "INVALID_INPUT", "承認済みartifactが必要です")
+            path_type = PureWindowsPath if profile["targetOs"] == "windows" else PurePosixPath
+            expected = path_type(profile["managementRoot"]) / "instances" / instance / "generations" / value["target"]["generation"] / "world"
+            require(path_type(value["worldRoot"]) == expected and ".." not in path_type(value["worldRoot"]).parts,
+                    "PROFILE_CHANGED", "選択枠と準備記録のworldが一致しません")
+            return dict(instanceId=instance, profileHash=profile_hash(profile), requestSha256=digest(raw),
+                        purpose=value["purpose"], generationId=value["target"]["generation"],
+                        allocationOperationId=value["operationId"], artifactId=artifact)
+        except RegistryError:
+            raise
+        except Exception as error:
+            raise RegistryError("INVALID_INPUT", "承認済み割当要求を確認してください") from error
     if command == "lookup-token":
         identifier(request["recordId"], "recordId")
         with build_lock(store.directory / "handoffs.lock"):

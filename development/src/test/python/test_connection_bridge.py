@@ -75,6 +75,52 @@ class BridgeTests(unittest.TestCase):
         path.write_bytes(before)
         with self.assertRaises(RegistryError): self.request('lookup-token', recordId='../prepared')
 
+    def test_preparation_input_reads_only_selected_fixed_request_and_never_calls_p(self):
+        from dev_server import storage
+        generation = '11111111-1111-4111-8111-111111111111'
+        raw = dict(format=1, purpose='NEW_GAME', operationId='22222222-2222-4222-8222-222222222222',
+                   target=dict(deploymentUuid='33333333-3333-4333-8333-333333333333',
+                               databaseUuid='44444444-4444-4444-8444-444444444444',
+                               worldUuid='55555555-5555-4555-8555-555555555555', generation=generation),
+                   snapshotSha256=None, databaseName='test_db', ownerRole='test_owner', maintenanceRole='test_maintenance',
+                   runtimeRole='test_game', worldRoot=str(Path(self.profile['managementRoot']) / 'instances/persistent-01/generations' / generation / 'world'),
+                   ownershipDirectory=str(self.directory / 'ownership'), artifactId='a' * 64)
+        path = self.directory / 'allocation-request.json'
+        storage.write(path, json.dumps(raw).encode())
+        before = path.read_bytes()
+        with patch('dev_server.connection_profiles.local_request') as rpc:
+            result = self.request('preparation-input', record=str(path), instanceId='persistent-01')
+            self.assertEqual(generation, result['generationId'])
+            self.assertEqual(raw['operationId'], result['allocationOperationId'])
+            self.assertEqual('NEW_GAME', result['purpose'])
+            self.assertNotIn('databaseName', result)
+            rpc.assert_not_called()
+        self.assertEqual(before, path.read_bytes())
+        raw['worldRoot'] = str(Path(self.profile['managementRoot']) / 'instances/other/generations' / generation / 'world')
+        path.write_bytes(json.dumps(raw).encode())
+        with self.assertRaises(RegistryError) as rejected:
+            self.request('preparation-input', record=str(path), instanceId='persistent-01')
+        self.assertTrue(rejected.exception.rejected_before_effect)
+        raw["worldRoot"] = str(Path(self.profile["managementRoot"]) / "instances/persistent-01/generations" / generation / "world")
+        for purpose in ("SNAPSHOT", "unsupported"):
+            raw["purpose"] = purpose
+            path.write_bytes(json.dumps(raw).encode())
+            with patch("dev_server.connection_profiles.local_request") as rpc:
+                with self.assertRaises(RegistryError) as rejected:
+                    self.request("preparation-input", record=str(path), instanceId="persistent-01")
+                self.assertTrue(rejected.exception.rejected_before_effect)
+                rpc.assert_not_called()
+
+    def test_preparation_input_rejects_duplicate_keys_without_p(self):
+        from dev_server import storage
+        path = self.directory / 'bad-input.json'
+        storage.write(path, b'{"purpose":"NEW_GAME","purpose":"RESTORE_EMPTY"}')
+        with patch('dev_server.connection_profiles.local_request') as rpc:
+            with self.assertRaises(RegistryError) as rejected:
+                self.request('preparation-input', record=str(path), instanceId='persistent-01')
+            self.assertTrue(rejected.exception.rejected_before_effect)
+            rpc.assert_not_called()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="manager-196-", dir="/private/tmp" if sys.platform == "darwin" else None)
         self.addCleanup(self.temp.cleanup)

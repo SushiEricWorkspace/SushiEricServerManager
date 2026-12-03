@@ -19,6 +19,7 @@ import javafx.stage.Stage
 import javafx.util.Duration
 import javafx.util.StringConverter
 import kotlinx.serialization.json.*
+import java.io.File
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.time.Instant
@@ -90,11 +91,19 @@ internal object ManagedConnectionDialog {
         }
         var offers = emptyList<JsonObject>()
         var preset: ManagedServerPreset? = null
+        var preparation: ManagedPreparation? = null
+        var preparationInstance: String? = null
+        val choosePreparation = Button("承認済み準備記録を選択").apply { id = "managed-preparation-record" }
+        var selectedRecordText: String? = null
+        val recordPath = TextField().apply { id = "managed-preparation-path"; promptText = "割当要求のファイル（空欄なら選択）" }
+        val preparationFile = Label("承認記録は未選択です。").apply { isWrapText = true }
+        val preparationReason = Label().apply { id = "managed-preparation-reason"; isWrapText = true }
+        val snapshot = TextField().apply { id = "managed-preparation-snapshot"; promptText = "復元元snapshot ID（空欄は設定済みtemplate）" }
         val presetOwner = TextField().apply { id = "managed-preset-owner" }
         val artifact = TextField().apply { id = "managed-preset-artifact" }
         val seed = TextField("0").apply { id = "managed-preset-seed" }
         val template = TextField().apply { id = "managed-preset-template" }
-        val eula = CheckBox("この環境の起動条件を承認し、Minecraft EULAに同意する")
+        val eula = CheckBox("この環境の起動条件を承認し、Minecraft EULAに同意する").apply { id = "managed-preset-eula" }
         val clientPython = TextField(settings.getProperty("clientPython", ""))
         val clientCli = TextField(settings.getProperty("clientCli", ""))
         val knownHosts = TextField(settings.getProperty("knownHosts", ""))
@@ -107,6 +116,7 @@ internal object ManagedConnectionDialog {
             settingsFile.outputStream().use { settings.store(it, "development connection (non-secret)") }
         }
         fun loadPreset() {
+            preparation = null; preparationInstance = null; selectedRecordText = null; preparationFile.text = "承認記録は未選択です。"
             val key = prefix()
             presetOwner.text = settings.getProperty(key + "owner", service!!.profile.operator)
             artifact.text = settings.getProperty(key + "artifact", "")
@@ -152,7 +162,8 @@ internal object ManagedConnectionDialog {
                 }
             }
         }
-        val actions = listOf(select, save, refresh, connect, restore, start, stop, reset, release)
+        val prepare = Button("借りて準備（起動しない）").apply { id = "managed-prepare-stopped" }
+        val actions = listOf(select, save, refresh, connect, restore, choosePreparation, prepare, start, stop, reset, release)
         fun display() {
             val current = service
             profileLabel.text = current?.profile?.let { it.name + " / " + it.json.getValue("host").jsonPrimitive.content } ?: "初回設定で環境を登録してください"
@@ -177,15 +188,34 @@ internal object ManagedConnectionDialog {
             select.isDisable = current?.uncertain == true || held
             save.isDisable = select.isDisable || current == null
             connect.isDisable = !usable || if (mode.value == ManagedMode.OFFLINE_PG)
-                !(selectedLoan && loan?.source == ManagedLease.Source.MANAGER && state in setOf("READY", "LEASED_STOPPED"))
+                !(selectedLoan && loan?.source == ManagedLease.Source.MANAGER && state in setOf("READY", "LEASED_STOPPED")
+                    && row?.get("generationBound")?.jsonPrimitive?.boolean == true && loan.offlineEditCandidate && loan.canRelease)
                 else state != "RUNNING" || !(selectedLoan || reconnectable || !held && handoff.value != null)
             start.text = if (loan == null && state == "AVAILABLE") "借りて初期化・起動" else "起動"
-            start.isDisable = !usable || preset == null || !(owned && state in setOf("READY", "LEASED_STOPPED") || loan == null && state == "AVAILABLE"
+            start.isDisable = !usable || current?.preparationState == ManagedConnectionService.PreparationState.ALLOCATION_REQUIRED || preset == null || !(owned && state in setOf("READY", "LEASED_STOPPED") || loan == null && state == "AVAILABLE"
                 && row?.get("owner") == JsonNull && row?.get("leaseExpired")?.jsonPrimitive?.boolean == false
                 && (row?.get("generation") == JsonNull || preset!!.templateId.isNotEmpty()))
+            preparationReason.text = when {
+                preparation == null || preparationInstance != row?.get("instanceId")?.jsonPrimitive?.content || selectedRecordText != recordPath.text -> "準備には、この枠の承認済み割当要求を明示選択してください。"
+                preset == null -> "初回設定の承認とEULA同意を保存してください。"
+                else -> try { preparation!!.plan(preset!!, row?.get("generation") != JsonNull, snapshot.text); "" }
+                    catch (error: IllegalArgumentException) { error.message ?: "承認入力を確認してください。" }
+            }
+            choosePreparation.isDisable = !usable
+            recordPath.isDisable = !usable || busy
+            snapshot.isDisable = !usable
+            prepare.text = if (owned) "準備（起動しない）" else if (preparation?.purpose == "NEW_GAME") "借用して正式割当を待つ" else "借りて準備（起動しない）"
+            prepare.isDisable = mode.value != ManagedMode.OFFLINE_PG || !usable || preparationReason.text.isNotEmpty()
+                || !(owned && state in setOf("READY", "LEASED_STOPPED") && row?.get("generationBound")?.jsonPrimitive?.boolean == false
+                    || loan == null && state == "AVAILABLE" && row?.get("owner") == JsonNull
+                    && row?.get("leaseExpired")?.jsonPrimitive?.boolean == false)
+            if (owned && current?.preparationState == ManagedConnectionService.PreparationState.ALLOCATION_REQUIRED)
+                responsibility.text += "\n同じ貸出で正式PG割当を完了してから準備してください。取消は返却から行えます。"
+            if (owned && !loan!!.offlineEditCandidate)
+                responsibility.text += "\n新規ゲームの準備直後は返却できますが、停止中PG編集には正式な保存済み世代が必要です。"
             stop.isDisable = !owned || state != "RUNNING"
-            reset.isDisable = !owned || state != "LEASED_STOPPED" || preset?.templateId.isNullOrEmpty()
-            release.isDisable = !owned || state != "LEASED_STOPPED"
+            reset.isDisable = !owned || current?.preparationState == ManagedConnectionService.PreparationState.ALLOCATION_REQUIRED || state != "LEASED_STOPPED" || preset?.templateId.isNullOrEmpty()
+            release.isDisable = !owned || state !in setOf("READY", "LEASED_STOPPED") || loan?.canRelease != true
             refresh.isDisable = current == null
             restore.isDisable = current == null || EditorSession.connection != null
             environments.isDisable = busy || current?.uncertain == true || held
@@ -197,6 +227,7 @@ internal object ManagedConnectionDialog {
             eula.isDisable = busy || select.isDisable
             progressRow.isVisible = progressShown; progressRow.isManaged = progressShown
             cancel.isDisable = busy && changing
+            snapshot.isDisable = snapshot.isDisable || busy
             if (busy) { actions.forEach { it.isDisable = true }; instance.isDisable = true; handoff.isDisable = true }
         }
         fun updateHandoffs() {
@@ -251,6 +282,8 @@ internal object ManagedConnectionDialog {
             if (row != null && service != null) { settings.setProperty(prefix() + "instance", row.getValue("instanceId").jsonPrimitive.content); saveSettings() }
         }
         mode.valueProperty().addListener { _, _, _ -> display() }
+        recordPath.textProperty().addListener { _, _, _ -> display() }
+        snapshot.textProperty().addListener { _, _, _ -> display() }
         handoff.valueProperty().addListener { _, _, _ -> display() }
         environments.valueProperty().addListener { _, _, file ->
             if (!selectingEnvironment && file != null) {
@@ -310,6 +343,53 @@ internal object ManagedConnectionDialog {
         }
         fun confirm(text: String): Boolean = Alert(Alert.AlertType.CONFIRMATION, text, ButtonType.OK, ButtonType.CANCEL)
             .apply { initOwner(stage); headerText = null; applyCommonStyle() }.showAndWait().orElse(ButtonType.CANCEL) == ButtonType.OK
+        choosePreparation.setOnAction {
+            val id = instance.value?.get("instanceId")?.jsonPrimitive?.content ?: return@setOnAction
+            val file = if (recordPath.text.isNotBlank()) File(recordPath.text) else FileChooser().apply {
+                title = "この枠の承認済み割当要求を選択"
+                extensionFilters.add(FileChooser.ExtensionFilter("割当要求", "*.json"))
+            }.showOpenDialog(stage) ?: return@setOnAction
+            recordPath.text = file.path
+            preparation = null; selectedRecordText = null
+            val text = recordPath.text
+            val profile = service!!.profile
+            background(false, "選択した承認記録を確認しています。") {
+                val selected = ManagedPreparation.load(profile, file.toPath(), id)
+                return@background { preparation = selected; preparationInstance = id; selectedRecordText = text; preparationFile.text = file.name }
+            }
+        }
+        prepare.setOnAction {
+            val row = instance.value
+            val id = row.getValue("instanceId").jsonPrimitive.content
+            val configured = preset!!
+            val selected = preparation!!
+            val snapshotId = snapshot.text
+            val message = when {
+                selected.purpose == "NEW_GAME" && service!!.lease == null ->
+                    "選択した空枠を借ります。同じ貸出で既存の正式PG割当を完了した後、改めて準備を選んでください。サーバー本体は起動しません。"
+                selected.purpose == "NEW_GAME" ->
+                    "この貸出へ正式割当した新規ゲーム用の世代を準備します。サーバー本体は起動しません。"
+                snapshotId.isNotEmpty() ->
+                    "登録済みsnapshot ${snapshotId}から別世代を準備します。旧世代は保持し、サーバー本体は起動しません。"
+                else ->
+                    "承認済みtemplate ${configured.templateId}から別世代を準備します。旧世代は保持し、サーバー本体は起動しません。"
+            }
+            if (!confirm(message)) return@setOnAction
+            background(message = "停止中の世代を準備しています。") {
+                val prepared = service!!.prepareStopped(id, configured, selected, snapshotId, ::updateProgress)
+                val complete = refreshRows(id)
+                return@background {
+                    complete()
+                    status.text = when {
+                        prepared == ManagedConnectionService.PreparationState.ALLOCATION_REQUIRED ->
+                            "貸出を取得しました。同じ貸出で正式PG割当を完了してから準備してください。取消は返却から行えます。"
+                        service!!.lease!!.offlineEditCandidate ->
+                            "準備が完了しました（停止中）。接続時に正式な正常点と排他を確認します。"
+                        else -> "新規ゲーム用の準備が完了しました。返却できます。停止中PG編集には正式な保存済み世代が必要です。"
+                    }
+                }
+            }
+        }
         start.setOnAction {
             val row = instance.value
             val id = row.getValue("instanceId").jsonPrimitive.content
@@ -324,19 +404,25 @@ internal object ManagedConnectionDialog {
             if (!confirm("選択した枠を${configured.templateId}からリセットします。旧世代は保持し、起動は別のボタンで行います。")) return@setOnAction
             background(message = "テンプレートからリセットしています。完了まで数分かかります。") { service!!.reset(id, configured, ::updateProgress); refreshRows(id) }
         }
-        release.setOnAction { background(message = "貸出を返却しています。") {
-            service!!.lease!!.release()
-            val profile = service!!.profile
-            profile.closeUnused()
-            service = ManagedConnectionService(ConnectionProfile.load(profile.file, profile.tools))
-            refreshRows(null, true)
-        } }
+        release.setOnAction {
+            if (!confirm("編集接続を閉じた貸出を返却します。世代・DB・バックアップは保持します。")) return@setOnAction
+            val id = service!!.lease!!.instanceId
+            background(message = "貸出を返却しています。") {
+                service!!.releaseStopped(id)
+                val profile = service!!.profile
+                profile.closeUnused()
+                service = ManagedConnectionService(ConnectionProfile.load(profile.file, profile.tools))
+                refreshRows(null, true)
+            }
+        }
         val sshSettings = TitledPane("SSHの初回設定", VBox(6.0, Label("このPCのPython 3.12 / 管理CLI / 確認済みknown_hosts"), clientPython, clientCli, knownHosts)).apply { isExpanded = false }
         val configuration = TitledPane("初回設定・環境情報", VBox(8.0, select, sshSettings, details, Label("借用時のowner"), presetOwner,
             Label("配置済みbundle ID"), artifact, Label("空枠のseed"), seed, Label("リセット元template（使わない場合は空欄）"), template, eula, save)
             .apply { styleClass.add("common-root"); padding = Insets(8.0) }).apply { isExpanded = service == null && settings.getProperty("profile") == null }
-        val form = VBox(12.0, environments, profileLabel, mode, instance, handoff, FlowPane(8.0, 8.0, connect, restore, start, stop, reset, release, refresh),
-            responsibility, status, progressRow, configuration, cancel).apply { styleClass.add("common-root"); padding = Insets(16.0) }
+        val preparationInputs = TitledPane("停止中PG準備の承認入力",
+            VBox(8.0, recordPath, choosePreparation, preparationFile, snapshot, preparationReason)).apply { isExpanded = true }
+        val form = VBox(12.0, environments, profileLabel, mode, instance, handoff, FlowPane(8.0, 8.0, connect, restore, prepare, start, stop, reset, release, refresh),
+            responsibility, status, progressRow, preparationInputs, configuration, cancel).apply { styleClass.add("common-root"); padding = Insets(16.0) }
         stage.scene = Utility.createScene(AppScreen.WIDGETS_ONLY, 740.0, 540.0, customRoot = ScrollPane(form).apply {
             isFitToWidth = true
             styleClass.add("managed-connection")

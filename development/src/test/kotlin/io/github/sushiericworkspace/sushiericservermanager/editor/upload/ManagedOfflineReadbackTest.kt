@@ -469,6 +469,29 @@ class ManagedOfflineReadbackTest {
         }
     }
 
+    @Test fun `H資源終了だけではwriter終了を証明せず閉門失敗を保持する`() = withFixture { f ->
+        f.peer.closeGate = "UNKNOWN"
+        assertFailsWith<IllegalStateException> { f.session.close {} }
+        f.peer.closeGate = "CLOSED"
+        f.session.close {}
+    }
+
+    @Test fun `ShopSaveSessionのpendingが残るとHの正常終端後も返却を保留する`() = withFixture(sharedSsh = true) { f ->
+        val offline = requireNotNull(f.session.offline)
+        assertFalse(offline.hasUnresolvedOriginal)
+        f.session.workspace.resolve("shop-pending.json").writeText(buildJsonObject {
+            put("storageContractVersion", 2)
+            put("binding", Json.parseToJsonElement(Json.encodeToString(PostgresRunBinding.serializer(), f.peer.binding)))
+            put("request", Json.parseToJsonElement(HostAdapterCodec.encodeRequest(f.request).decodeToString()))
+        }.toString())
+        assertTrue(offline.hasUnresolvedOriginal)
+        f.session.close {}
+        val lease = requireNotNull(f.lease)
+        lease.writerClosed(offline.hasUnresolvedOriginal)
+        assertFalse(lease.canRelease)
+        assertTrue(f.session.workspace.resolve("shop-pending.json").isFile)
+    }
+
     private fun withFixture(sharedSsh: Boolean = false, test: (Fixture) -> Unit) {
         val root = createTempDirectory("managed-offline-readback-")
         val fixture = Fixture(root, sharedSsh)
@@ -615,6 +638,7 @@ class ManagedOfflineReadbackTest {
         var failureAction: String? = null
         var failure: Exception? = null
         var onClose: (() -> Unit)? = null
+        var closeGate = "CLOSED"
         var listFailurePath: String? = null
         var oversizeRead = false
         var failEdit = true
@@ -652,7 +676,7 @@ class ManagedOfflineReadbackTest {
                     put("context", context()); put("gateState", "CLOSED"); put("pending", false)
                     put("operationStatus", "UNKNOWN"); put("responseAvailable", false)
                 }
-                "writer-close" -> { onClose?.invoke(); resource = "CLOSED"; buildJsonObject { put("closed", true); put("resourceState", resource) } }
+                "writer-close" -> { onClose?.invoke(); resource = "CLOSED"; buildJsonObject { put("closed", true); put("resourceState", resource); put("gateState", closeGate) } }
                 "writer-io" -> {
                     val message = payload.getValue("request").jsonObject
                     if (message["action"] == JsonPrimitive("list")) {
