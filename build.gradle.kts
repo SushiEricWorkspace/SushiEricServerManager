@@ -74,7 +74,7 @@ val dataModelDevelopmentCoordinate = developmentInput("dataModelDevelopmentCoord
 // 固定正式版による利用側PG検証。包装・起動は検証runnerの対象外です。
 val postgresPortValidation = providers.gradleProperty("postgresPortValidation").orNull == "true"
 if (postgresPortValidation) {
-    check(dataModelReleaseVersion == "0.4.0" && !releaseTaskRequested)
+    check(dataModelReleaseVersion == "0.5.0" && !releaseTaskRequested)
 }
 if (dataModelDevelopmentCoordinate != null && (dataModelReleaseVersion != null || !Regex(
         """io\.github\.sushiericworkspace:sushieric-datamodel-editor-dev:0\.1\.0-dev\.[a-zA-Z0-9.-]+"""
@@ -794,7 +794,7 @@ if (postgresPortValidation) {
     val hostRuntime = configurations.create("postgresPortHostRuntime")
     val hostCoordinate = "io.github.sushiericworkspace:sushieric-datamodel-host-adapter:" +
         requireNotNull(dataModelReleaseVersion).substringAfterLast(':') + ":runtime@zip"
-    check(combatCoreReleaseVersion == "0.2.0")
+    check(combatCoreReleaseVersion == "0.3.0")
     dependencies.add(hostRuntime.name, hostCoordinate)
     val verifyPort = tasks.register("verifyPostgresPortInputs") {
         inputs.files(hostRuntime, configurations.runtimeClasspath)
