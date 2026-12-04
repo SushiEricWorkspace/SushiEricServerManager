@@ -116,6 +116,29 @@ class ManagedOfflineReadbackTest {
         assertContentEquals(raw, file.readBytes())
     }
 
+    @Test fun `Darwinの別volumeとFILEIDと旧deviceは元session復元前に拒否する`() = withFixture { f ->
+        f.pending("closed")
+        val file = f.session.workspace.resolve("host-original.json")
+        val raw = file.readBytes()
+        val pending = f.session.workspace.resolve("shop-pending.json").readBytes()
+        val saved = Json.parseToJsonElement(raw.decodeToString()).jsonObject
+        val binding = saved.getValue("binding").jsonObject
+        val original = binding.getValue("worldIdentity").jsonPrimitive.content
+        assertEquals("darwin-file-v1:12345678-1234-4234-8234-123456789abc:18446744073709551615", original)
+        for (identity in listOf(
+            original.replace("12345678-1234-4234-8234-123456789abc", "22345678-1234-4234-8234-123456789abc"),
+            original.replace("18446744073709551615", "18446744073709551614"), "(dev=16777220,ino=123)")) {
+            file.writeText(JsonObject(saved + ("binding" to JsonObject(binding + ("worldIdentity" to JsonPrimitive(identity))))).toString())
+            val changed = file.readBytes()
+            f.peer.calls.clear()
+            assertFailsWith<IllegalArgumentException> { restore(f.profile, file) { f.peer } }
+            assertTrue(f.peer.calls.all { it.first == "writer-check" })
+            assertContentEquals(changed, file.readBytes())
+            assertContentEquals(pending, f.session.workspace.resolve("shop-pending.json").readBytes())
+        }
+        file.writeBytes(raw)
+    }
+
     @Test fun `改変metadataと別profileをP接続前に拒否する`() = withFixture { f ->
         f.pending("closed")
         val file = f.session.workspace.resolve("host-original.json")

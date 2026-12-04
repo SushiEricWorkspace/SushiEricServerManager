@@ -26,19 +26,19 @@ on:
       data_model_ref:
         description: 'ビルドに使うSushiEricDataModelのブランチまたはタグ'
         type: string
-        default: v0.4.0
+        default: v0.5.0
       data_model_release_version:
-        description: 'SushiEricDataModelの正式版のバージョン（例: 0.4.0）。CombatCoreと同時に指定する'
+        description: 'SushiEricDataModelの正式版のバージョン（例: 0.5.0）。CombatCoreと同時に指定する'
         type: string
-        default: '0.4.0'
+        default: '0.5.0'
       combat_core_ref:
         description: 'ビルドに使うCombatCoreのブランチまたはタグ'
         type: string
-        default: v0.2.0
+        default: v0.3.0
       combat_core_release_version:
-        description: 'CombatCoreの正式版のバージョン（例: 0.2.0）。DataModelと同時に指定する'
+        description: 'CombatCoreの正式版のバージョン（例: 0.3.0）。DataModelと同時に指定する'
         type: string
-        default: '0.2.0'
+        default: '0.3.0'
 
 permissions:
   contents: read

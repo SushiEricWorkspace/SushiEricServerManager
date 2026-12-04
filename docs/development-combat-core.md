@@ -41,7 +41,7 @@ CI/専用検証等で入力を直接渡す場合は、同じ固定tupleを指定
 -PcombatCoreSourceCommit=<Core完全commit>
 ```
 
-PG契約の正式版では`dataModelReleaseVersion=0.4.0`、`combatCoreReleaseVersion=0.2.0`、`combatCoreDataModelCoordinate=io.github.sushiericworkspace:sushieric-datamodel:0.4.0`を指定します。開発版/正式版やDataModel版の混在は拒否します。
+PG契約の正式版では`dataModelReleaseVersion=0.5.0`、`combatCoreReleaseVersion=0.3.0`、`combatCoreDataModelCoordinate=io.github.sushiericworkspace:sushieric-datamodel:0.5.0`を指定します。開発版/正式版やDataModel版の混在は拒否します。
 
 ManagerのruntimeはEditor用DataModelだけを載せ、Core経由のMod用DataModelを除外します。`verifyReleaseContents`/`verifyReleaseDistribution`で重複・依存版・配布を検査し、`recordCombatCoreDependency`が実座標/JAR hashと同じtupleのsource commitを`build/reports/combat-core-dependencies.properties`へ記録します。
 

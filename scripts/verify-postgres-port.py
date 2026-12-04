@@ -1,4 +1,4 @@
-"""正式版DataModel 0.4.0 / CombatCore 0.2.0でManagerのPG接続を検証する。"""
+"""正式版DataModel 0.5.0 / CombatCore 0.3.0でManagerのPG接続を検証する。"""
 import argparse
 import ctypes
 import hashlib
@@ -8,24 +8,24 @@ import shutil
 import subprocess
 import time
 
-VERSION = "0.4.0"
-CORE_VERSION = "0.2.0"
-DATAMODEL_COMMIT = "aa0a3b7ed4221eae79c82acde15db536620548ca"
+VERSION = "0.5.0"
+CORE_VERSION = "0.3.0"
+DATAMODEL_COMMIT = "e519fa64e062302e44813175c261852b0aaae55a"
 CORE_COMMIT = "9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65"
 GROUP = "io.github.sushiericworkspace"
 HASHES = {
     "sushieric-datamodel": {
-        "jar": "34bc692bce82cb9c8a0fcc53206ce6c0e90c03749eb7f56e315cbe0eb7495abb",
-        "pom": "8986271cdb95ae0fe092384ebe7cde7e9ec3c7b6f98a332f8ea8f1b09774eb63"
+        "jar": "3415a31c5f1f419c9b4520ba0dc7ed72d290f818a263c26407585c9cbc22860b",
+        "pom": "98be993ed9ce727f28113a5797bc7738d4249b8f230a200347491bc8df053049"
     },
     "sushieric-datamodel-host-adapter": {
-        "runtime.zip": "4bc9d3e7a11f0f8a3443778f900917a15a7924a5df3a8e521d4decbab6574986",
-        "pom": "7e659661446a2badd5afe009650cc27f6a5fa8b04eec348bc78cf4feb48d0b66"
+        "runtime.zip": "0cc74e41a509a7ce0dbe775e381929e541b6159d6c9b247a635581faa4099067",
+        "pom": "41e5738983e0015ec139a7c0f9530ce54930a03246c942cc3f5a83181151b593"
     },
     "sushieric-combat-core": {
         "jar": "0fd15aa22caf19aab6af75cdde41031fd7c075d4a498dbec555c450315e118e7",
-        "pom": "550d5d648a4334cfc54a06888a1efd9e0e31bff88743c595df275828999b7d24",
-        "module": "80ff4c221fdbb022e7d71a1225b302c71cfef0377d3c6a3b899946593a201b5c"
+        "pom": "aacbd21918a4dff540bb1093386e2011b375e1a05430a2d01ba54176bbd5a7f4",
+        "module": "87938bb54b1f23010ac0c61c9885ddc810578cca821eb2af6f1c1a325010007c"
     }
 }
 
@@ -39,7 +39,7 @@ def resources():
     memory.length = ctypes.sizeof(memory)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
         raise OSError("空きRAMを確認できません")
-    return memory.available / 1024**3, shutil.disk_usage("C:/").free / 1024**3
+    return memory.available, shutil.disk_usage("C:/").free
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -72,12 +72,12 @@ def main():
     until = time.monotonic() + 6 * 60 * 60
     while True:
         ram, disk = resources()
-        print(f"resource-gate RAM={ram:.6f}GiB C={disk:.6f}GiB", flush=True)
-        if ram >= (24.0 if pg else 16.0) and disk >= 100.0:
+        print(f"resource-gate RAMBytes={ram} CFreeBytes={disk}", flush=True)
+        if ram >= (24 if pg else 16) * 1024**3 and disk >= 100 * 1024**3:
             break
         if time.monotonic() >= until:
             raise RuntimeError("resource-waitの上限に到達しました")
-        time.sleep(180)
+        time.sleep(30)
     work = args.work_root
     work.mkdir(parents=True, exist_ok=True)
     temp = work / "tmp"

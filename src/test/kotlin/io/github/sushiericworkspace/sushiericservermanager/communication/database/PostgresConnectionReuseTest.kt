@@ -17,6 +17,8 @@ import net.schmizz.sshj.sftp.FileMode
 import net.schmizz.sshj.sftp.RemoteResourceInfo
 import org.junit.jupiter.api.io.TempDir
 import org.mockito.Mockito.*
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
@@ -163,6 +165,56 @@ class PostgresConnectionReuseTest {
                 assertContentEquals(bytes, Files.readAllBytes(file))
                 assertEquals(0, sends)
             }
+        }
+    }
+
+    @Test fun `SSH再生成後は新Darwin bindingの元本文と期限だけをREAD ONLY照合する`() {
+        val reference = postgresReference()
+        val binding = reference.status.state.binding
+        assertTrue(binding.worldIdentity.endsWith(":18446744073709551615"))
+        for (outcome in listOf(PostgresOfflineLookupOutcome.COMPLETE, PostgresOfflineLookupOutcome.INCOMPLETE)) {
+            val request = HostAdapterRequest(requestId = UUID.randomUUID().toString(), worldUuid = binding.worldUuid,
+                deadlineEpochMillis = 1, action = HostAdapterAction.Edit(emptyList()))
+            val pending = root.resolve("ssh-" + outcome.name + "/pending.json")
+            ShopSaveSession(object : ShopTransport {
+                override fun worldUuid() = binding.worldUuid
+                override fun databaseBinding() = binding
+                override fun execute(request: HostAdapterRequest) = HostAdapterResponse(requestId = request.requestId,
+                    status = HostAdapterStatus.UNKNOWN)
+            }, pending).execute(request)
+            val before = Files.readAllBytes(pending)
+            val client = mock(SSHClient::class.java)
+            `when`(client.isConnected).thenReturn(true)
+            stubSshRunState(client, reference)
+            val session = mock(Session::class.java)
+            val command = mock(Session.Command::class.java)
+            val sent = ByteArrayOutputStream()
+            val launched = mutableListOf<String>()
+            `when`(client.startSession()).thenReturn(session)
+            `when`(session.exec(anyString())).thenAnswer { call ->
+                launched += call.getArgument<String>(0)
+                command
+            }
+            `when`(command.outputStream).thenReturn(sent)
+            `when`(command.errorStream).thenReturn(ByteArrayInputStream(byteArrayOf()))
+            `when`(command.inputStream).thenReturn(ByteArrayInputStream(PostgresOfflineLookupCodec.encodeResponse(
+                PostgresOfflineLookupResponse(outcome, request.requestId, PostgresOfflineLookupCodec.requestHash(request), reference.status.sha256))))
+            `when`(command.exitStatus).thenReturn(if (outcome == PostgresOfflineLookupOutcome.COMPLETE) 0 else 3)
+            val transport = SshShopTransport({ client }, reference, RemoteOperatingSystem.entries.first { it.family != RemoteOperatingSystem.Family.WINDOWS })
+            try {
+                val restored = ShopSaveSession(transport, pending)
+                val result = restored.reconcile()
+                assertEquals(if (outcome == PostgresOfflineLookupOutcome.COMPLETE) HostAdapterStatus.SUCCESS else HostAdapterStatus.UNKNOWN, result.status)
+                assertEquals(request, HostAdapterCodec.decodeRequest(sent.toByteArray()))
+                assertEquals(listOf(true), launched.map { it.contains("PostgresOfflineLookupCli") && !it.contains("PostgresWriterCli") })
+                if (outcome != PostgresOfflineLookupOutcome.COMPLETE) {
+                    assertEquals(request, restored.pending())
+                    assertContentEquals(before, Files.readAllBytes(pending))
+                    assertFails { restored.execute(request.copy(requestId = UUID.randomUUID().toString())) }
+                    assertEquals(1, launched.size)
+                }
+            } finally { transport.close() }
+            verify(client, times(1)).startSession()
         }
     }
 

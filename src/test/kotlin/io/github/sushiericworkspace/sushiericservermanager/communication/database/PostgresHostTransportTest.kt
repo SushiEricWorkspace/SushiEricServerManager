@@ -125,8 +125,11 @@ class PostgresHostTransportTest {
         val session = ShopSaveSession(PostgresHostTransport(reference, { channel }), file)
         session.execute(edit(reference))
         val bytes = Files.readAllBytes(file)
-        for (value in listOf(reference.status.state.binding.databaseUuid, reference.status.state.binding.generation)) {
-            val replacement = reference.copy(runState = reference.runState.replace(value, UUID.randomUUID().toString()))
+        for (value in listOf(reference.status.state.binding.databaseUuid, reference.status.state.binding.generation,
+            reference.status.state.binding.worldIdentity, reference.status.state.binding.ownershipIdentity)) {
+            val replacement = reference.copy(runState = reference.runState.replace(value,
+                if (value.startsWith("darwin-file-v1:")) value.replace("12345678-1234-4234-8234-123456789abc", "22345678-1234-4234-8234-123456789abc")
+                else UUID.randomUUID().toString()))
             replacement.validate()
             val other = PostgresHostTransport(replacement, { error("別DBへ送信しません") })
             assertFails { ShopSaveSession(other, file).reconcile() }

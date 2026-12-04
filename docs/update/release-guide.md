@@ -32,9 +32,9 @@ jpackageの版で先頭に1を足すのは、macOSのjpackageが先頭の数字�
 タスクworktreeなどSushiEricDataModelの正式artifactが兄弟配置にない環境では、
 `-PdataModelReleaseRepository=<Mavenリポジトリの絶対パス>`と
 `-PcombatCoreReleaseRepository=<Mavenリポジトリの絶対パス>`でそれぞれの保存先を指定する。
-PG契約の固定組はDataModel `0.4.0`（Host adapterも同版）とCombatCore `0.2.0`。
-DataModelのタグ`v0.4.0`は`aa0a3b7ed4221eae79c82acde15db536620548ca`、
-Coreのタグ`v0.2.0`は`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`を指す。
+PG契約の固定組はDataModel `0.5.0`（Host adapterも同版）とCombatCore `0.3.0`。
+DataModelのタグ`v0.5.0`は`e519fa64e062302e44813175c261852b0aaae55a`、
+Coreのタグ`v0.3.0`は`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`を指す。
 正式成果物は各Release添付の`input-lock.json`にある座標・commit・SHA-256と照合する。
 固定Hostを含む検証は[履歴のDB読取](../editor/history-database-read.md#検証と正式化)を参照する。
 
@@ -50,10 +50,10 @@ Coreのタグ`v0.2.0`は`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`を指す。
 | 入力 | 内容 |
 |---|---|
 | `os` | 作成するOS。`windows`、`macos`、`both`から選ぶ。既定は`windows` |
-| `data_model_ref` | ビルドに使うSushiEricDataModelのブランチまたはタグ。既定は`v0.4.0` |
-| `data_model_release_version` | SushiEricDataModelの正式版のバージョン（`X.Y.Z`、`v`なし）。既定は`0.4.0`。CombatCoreと同時に指定 |
-| `combat_core_ref` | ビルドに使うCombatCoreのブランチまたはタグ。既定は`v0.2.0` |
-| `combat_core_release_version` | CombatCoreの正式版のバージョン（`X.Y.Z`、`v`なし）。既定は`0.2.0`。DataModelと同時に指定 |
+| `data_model_ref` | ビルドに使うSushiEricDataModelのブランチまたはタグ。既定は`v0.5.0` |
+| `data_model_release_version` | SushiEricDataModelの正式版のバージョン（`X.Y.Z`、`v`なし）。既定は`0.5.0`。CombatCoreと同時に指定 |
+| `combat_core_ref` | ビルドに使うCombatCoreのブランチまたはタグ。既定は`v0.3.0` |
+| `combat_core_release_version` | CombatCoreの正式版のバージョン（`X.Y.Z`、`v`なし）。既定は`0.3.0`。DataModelと同時に指定 |
 
 既定は固定タグの正式版を使う。開発配布では両refも対象の開発commitへ変更し、両方の正式版を空欄にすると、同じDataModel版を参照する開発DataModel/Core artifactを発行して開発配布を作る。workflowは各source commitとartifactの固定座標をManagerへ渡す。
 
