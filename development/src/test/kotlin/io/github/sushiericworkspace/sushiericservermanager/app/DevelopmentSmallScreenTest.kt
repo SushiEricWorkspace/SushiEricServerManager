@@ -59,7 +59,7 @@ class DevelopmentSmallScreenTest {
     @Test fun `停止中準備は明示記録を要求し確認取消と二重押下で追加取得しない`() =
         ManagedConnectionServiceTest.withFixture { profile, _ ->
             assumeTrue(System.getProperty("glass.platform") == "headless", "実画面を使わないHeadless実装だけで検証します")
-            val fixture = ManagedConnectionServiceTest.ButtonFixture(profile).apply { generation = JsonPrimitive("saved-generation") }
+            val fixture = ManagedConnectionServiceTest.ButtonFixture(profile)
             val field = ManagedConnectionDialog::class.java.getDeclaredField("service").apply { isAccessible = true }
             val previous = field.get(null)
             val owner = onFx {
@@ -76,52 +76,73 @@ class DevelopmentSmallScreenTest {
             var dialog: Stage? = null
             try {
                 waitFor {
-                    dialog = Window.getWindows().filterIsInstance<Stage>().find { it.title == "開発環境" }
+                    dialog = Window.getWindows().filterIsInstance<Stage>().find { it.title == "開発用サーバーに接続" }
                     dialog?.scene?.lookup("#managed-instance")?.let { (it as ComboBox<*>).value != null } == true
                 }
                 val stage = dialog!!
                 fun button(id: String) = stage.scene.lookup("#$id") as Button
                 onFx {
-                    (stage.scene.lookup("#managed-mode") as ComboBox<*>).selectionModel.select(ManagedMode.OFFLINE_PG.ordinal)
-                    assertTrue(button("managed-prepare-stopped").isDisabled)
-                    assertTrue((stage.scene.lookup("#managed-preparation-reason") as Label).text.isNotBlank())
+                    assertTrue(button("managed-begin").isDisabled)
+                    val purposes = stage.scene.lookup("#managed-purpose") as ComboBox<*>
+                    assertTrue(stage.scene.root.lookupAll(".label").filterIsInstance<Label>().any { it.labelFor === purposes })
+                    assertTrue(stage.scene.root.lookupAll(".label").filterIsInstance<Label>().any { it.labelFor === stage.scene.lookup("#managed-environment") })
+                    purposes.selectionModel.select(ManagedConnectionPurpose.LOOKUP.ordinal)
+                    assertFalse(stage.scene.lookup("#managed-instance-input").isVisible)
+                    assertFalse(stage.scene.lookup("#managed-preparation-input").isVisible)
+                    assertFalse(button("managed-begin").isDisabled)
+                    purposes.selectionModel.select(ManagedConnectionPurpose.OFFLINE.ordinal)
+                    assertTrue(stage.scene.lookup("#managed-instance-input").isVisible)
+                    assertTrue((stage.scene.lookup("#managed-begin-reason") as Label).text.isNotBlank())
                     stage.scene.root.lookupAll(".titled-pane").filterIsInstance<TitledPane>().forEach { it.isExpanded = true }
                     stage.scene.root.applyCss(); stage.scene.root.layout()
                     (stage.scene.lookup("#managed-preset-owner") as TextField).text = "test-owner"
-                    (stage.scene.lookup("#managed-preset-artifact") as TextField).text = "a".repeat(64)
                     (stage.scene.lookup("#managed-preset-seed") as TextField).text = "7"
                     (stage.scene.lookup("#managed-preset-template") as TextField).text = "trial"
-                    (stage.scene.lookup("#managed-preset-eula") as CheckBox).isSelected = true
                     button("managed-preset-save").fire()
                     (stage.scene.lookup("#managed-preparation-path") as TextField).text =
-                        profile.file.parent.parent.resolve("restore-request.json").toString()
+                        profile.file.parent.parent.resolve("new-request.json").toString()
                     button("managed-preparation-record").fire()
                 }
-                waitFor { !button("managed-prepare-stopped").isDisabled }
+                waitFor { !button("managed-begin").isDisabled }
                 onFx {
                     Platform.runLater { confirmation(ButtonType.CANCEL) }
-                    button("managed-prepare-stopped").fire()
+                    button("managed-begin").fire()
                     assertTrue(fixture.mutations().isEmpty())
                     Platform.runLater { confirmation(ButtonType.OK) }
-                    button("managed-prepare-stopped").fire()
-                    assertTrue(button("managed-prepare-stopped").isDisabled)
-                    button("managed-prepare-stopped").fire()
+                    button("managed-begin").fire()
+                    assertTrue(button("managed-begin").isDisabled)
+                    button("managed-begin").fire()
                 }
-                waitFor { (stage.scene.lookup("#managed-status") as Label).text.startsWith("準備が完了") && !button("managed-connect").isDisabled }
+                waitFor { !button("managed-continue").isDisabled && button("managed-continue").isVisible }
                 onFx {
-                    assertEquals(listOf("acquire", "reset"), fixture.mutations())
+                    assertEquals(listOf("acquire"), fixture.mutations())
+                    assertTrue((stage.scene.lookup("#managed-purpose") as ComboBox<*>).isDisabled)
+                    assertTrue(button("managed-preparation-record").isDisabled)
+                    assertTrue((stage.scene.lookup("#managed-progress-percent") as Label).text.contains("2/4"))
+                    button("managed-continue").fire()
+                }
+                waitFor { (stage.scene.lookup("#managed-status") as Label).text.startsWith("データの準備が完了") && !button("managed-release").isDisabled }
+                val completion = onFx {
+                    val message = (stage.scene.lookup("#managed-status") as Label).text
+                    button("managed-refresh").fire()
+                    message
+                }
+                waitFor { !button("managed-refresh").isDisabled }
+                onFx {
+                    assertEquals(completion, (stage.scene.lookup("#managed-status") as Label).text)
+                    assertEquals(listOf("acquire", "prepare"), fixture.mutations())
                     assertEquals("11111111-1111-4111-8111-111111111111",
-                        fixture.commands.single { it.first == "reset" }.second["generationId"]?.jsonPrimitive?.content)
-                    assertFalse(button("managed-connect").isDisabled)
+                        fixture.commands.single { it.first == "prepare" }.second["generationId"]?.jsonPrimitive?.content)
                     assertFalse(button("managed-release").isDisabled)
+                    assertTrue((stage.scene.lookup("#managed-begin-reason") as Label).text.contains("初回"))
                     Platform.runLater { confirmation(ButtonType.CANCEL) }
                     button("managed-release").fire()
-                    assertEquals(listOf("acquire", "reset"), fixture.mutations())
+                    assertEquals(listOf("acquire", "prepare"), fixture.mutations())
                     stage.width = 600.0; stage.height = 400.0
                     val scroll = stage.scene.root as ScrollPane
                     scroll.applyCss(); scroll.layout(); scroll.vvalue = 1.0; scroll.layout()
-                    button("managed-preparation-record").requestFocus()
-                    assertEquals(button("managed-preparation-record"), stage.scene.focusOwner)
+                    button("managed-release").requestFocus()
+                    assertEquals(button("managed-release"), stage.scene.focusOwner)
                 }
             } finally {
                 fixture.service.lease?.abort()
@@ -155,14 +176,21 @@ class DevelopmentSmallScreenTest {
                 var dialog: Stage? = null
                 try {
                     waitFor {
-                        dialog = Window.getWindows().filterIsInstance<Stage>().find { it.title == "開発環境" }
+                        dialog = Window.getWindows().filterIsInstance<Stage>().find { it.title == "開発用サーバーに接続" }
                         dialog?.scene?.lookup("#managed-responsibility")?.let { (it as Label).text.contains(expected) } == true
                     }
                     onFx {
                         val stage = dialog!!
-                        (stage.scene.lookup("#managed-mode") as ComboBox<*>).selectionModel.select(ManagedMode.OFFLINE_PG.ordinal)
-                        assertTrue((stage.scene.lookup("#managed-connect") as Button).isDisabled)
+                        assertTrue((stage.scene.lookup("#managed-begin") as Button).isDisabled)
                         assertTrue((stage.scene.lookup("#managed-responsibility") as Label).text.contains(expected))
+                        if (fixture.service.preparationState == ManagedConnectionService.PreparationState.PREPARED) {
+                            stage.scene.root.lookupAll(".titled-pane").filterIsInstance<TitledPane>().forEach { it.isExpanded = true }
+                            stage.scene.root.applyCss(); stage.scene.root.layout()
+                            assertTrue((stage.scene.lookup("#managed-reset-file") as Button).isVisible)
+                            assertFalse((stage.scene.lookup("#managed-reset-file") as Button).isDisabled)
+                            assertTrue((stage.scene.lookup("#managed-reset") as Button).isDisabled)
+                            assertFalse((stage.scene.lookup("#managed-preset-template") as TextField).isDisabled)
+                        }
                     }
                 } finally {
                     onFx { dialog?.close(); owner.close(); field.set(null, previous) }
@@ -170,10 +198,10 @@ class DevelopmentSmallScreenTest {
                 }
             }
             try {
-                inspect("同じ貸出で正式PG割当")
+                inspect("運用担当者の作業を待っています")
                 assertEquals(ManagedConnectionService.PreparationState.PREPARED,
                     fixture.service.prepareStopped("persistent-01", preset, selected))
-                inspect("正式な保存済み世代")
+                inspect("初回の起動と正常停止")
                 assertFalse(fixture.commands.any { it.first.startsWith("writer-") || it.first == "start" || it.first == "stop" })
             } finally { fixture.service.lease?.abort() }
         }

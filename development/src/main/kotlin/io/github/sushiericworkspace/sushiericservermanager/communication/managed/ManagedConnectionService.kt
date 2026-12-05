@@ -64,7 +64,7 @@ class ManagedConnectionService(val profile: ConnectionProfile, private val clien
     fun start(instance: String, preset: ManagedServerPreset, onProgress: (Int, Int, String) -> Unit = { _, _, _ -> }) {
         check(!uncertain)
         check(preparationState != PreparationState.ALLOCATION_REQUIRED) { "承認済み準備記録から正式準備を完了してください。" }
-        onProgress(0, 4, "環境と枠を照合しています。")
+        onProgress(0, 4, "接続先とテストサーバーを確認しています。")
         val loan = prepareLease(instance, preset, onProgress)
         onProgress(3, 4, "サーバーを起動しています。")
         loan.runtime("start")
@@ -78,14 +78,14 @@ class ManagedConnectionService(val profile: ConnectionProfile, private val clien
         val loan = checkNotNull(lease)
         check(loan.source == ManagedLease.Source.MANAGER && loan.instanceId == instance)
         val preparation = preset.preparation(true)
-        onProgress(0, 3, "貸出を照合しています。")
+        onProgress(0, 3, "使用中のテストサーバーを確認しています。")
         val checked = loan.checkLease()
         check(checked["state"]?.jsonPrimitive?.content == "LEASED_STOPPED")
-        onProgress(1, 3, "テンプレートからリセットしています。完了まで数分かかります。")
+        onProgress(1, 3, "初期データから作り直しています。完了まで数分かかります。")
         loan.prepareGeneration(preparation.first, preparation.second)
-        onProgress(2, 3, "準備済み世代を照合しています。")
+        onProgress(2, 3, "準備したデータを確認しています。")
         check(loan.checkLease()["state"]?.jsonPrimitive?.content == "READY")
-        onProgress(3, 3, "リセットが完了しました。起動ボタンから起動できます。")
+        onProgress(3, 3, "データを作り直しました。開始ボタンで編集へ進めます。")
     }
 
     internal enum class PreparationState { ALLOCATION_REQUIRED, PREPARED }
@@ -94,12 +94,12 @@ class ManagedConnectionService(val profile: ConnectionProfile, private val clien
     internal fun prepareStopped(instance: String, preset: ManagedServerPreset, preparation: ManagedPreparation,
         snapshotId: String = "", onProgress: (Int, Int, String) -> Unit = { _, _, _ -> }): PreparationState {
         check(!uncertain)
-        onProgress(0, 4, "環境と準備条件を照合しています。")
+        onProgress(0, 4, "接続先と準備ファイルを確認しています。")
         val row = instances().single { it["instanceId"]?.jsonPrimitive?.content == instance }
         preparation.verify(profile, instance)
         val plan = preparation.plan(preset, row["generation"] != JsonNull, snapshotId)
         if (preparation.purpose == "NEW_GAME" && lease == null) {
-            onProgress(1, 4, "貸出を取得しています。")
+            onProgress(1, 4, "テストサーバーの使用を開始しています。")
             val loan = borrow(instance, preset.owner)
             check(loan.token["expectedGeneration"] == row["generation"]) { "借用時に世代が変わりました。準備は送信していません。" }
             val checked = loan.checkLease()
@@ -107,22 +107,60 @@ class ManagedConnectionService(val profile: ConnectionProfile, private val clien
                 loan.holdUnknown()
                 error("正式割当前の貸出状態を確認できません。")
             }
-            onProgress(4, 4, "貸出を取得しました。同じ貸出で正式PG割当を完了してから準備してください。")
+            onProgress(4, 4, "運用担当者の作業を待っています。担当者に、このテストサーバーで準備ファイルのデータ使用許可を完了するよう依頼してください。")
             preparationState = PreparationState.ALLOCATION_REQUIRED
             return PreparationState.ALLOCATION_REQUIRED
         }
         val loan = prepareLease(instance, preset, onProgress, plan)
-        onProgress(3, 4, "準備済み世代を照合しています。")
+        onProgress(3, 4, "準備したデータを確認しています。")
         try {
             val checked = loan.checkLease()
             check(checked["state"]?.jsonPrimitive?.content in setOf("READY", "LEASED_STOPPED")
                 && checked["generationBound"]?.jsonPrimitive?.boolean == true)
         } catch (error: Exception) { loan.holdUnknown(); throw error }
         onProgress(4, 4, if (loan.offlineEditCandidate)
-            "準備が完了しました（停止中）。接続時に正式な正常点と排他を確認します。"
-            else "新規ゲーム用の準備が完了しました。返却できます。停止中PG編集には正式な保存済み世代が必要です。")
+            "データの準備が完了しました。編集できることを確認しています。"
+            else "新しいデータを準備しました。初回はサーバーを起動して正常に停止した後に編集できます。")
         preparationState = PreparationState.PREPARED
         return PreparationState.PREPARED
+    }
+
+    internal enum class BeginResult { WAITING_FOR_PERMISSION, DATA_READY, CONNECT }
+
+    /**
+     * 開始時に確認した条件を順に実行します。既存照会には割当完了の証明がないため、待機後は明示の続行が必要です。
+     * continueAfterPermissionは再開の意思だけを表し、完了証明の検査は既存のprepare/reset/restoreへ委譲します。
+     */
+    internal fun begin(instance: String, mode: ManagedMode, preset: ManagedServerPreset?,
+        preparation: ManagedPreparation?, snapshot: String, handoff: JsonObject?,
+        continueAfterPermission: Boolean = false, onProgress: (Int, Int, String) -> Unit = { _, _, _ -> }): BeginResult {
+        check(!uncertain)
+        val row = instances().single { it["instanceId"]?.jsonPrimitive?.content == instance }
+        if (mode == ManagedMode.RUNNING && row["state"] == JsonPrimitive("RUNNING")) {
+            onProgress(3, 4, "編集接続を確認しています。")
+            connect(instance, handoff, mode)
+            return BeginResult.CONNECT
+        }
+        val current = lease
+        if (current == null || row["generationBound"] != JsonPrimitive(true)) {
+            if (preparationState == PreparationState.ALLOCATION_REQUIRED && !continueAfterPermission)
+                return BeginResult.WAITING_FOR_PERMISSION
+            val result = prepareStopped(instance, requireNotNull(preset), requireNotNull(preparation), snapshot, onProgress)
+            if (result == PreparationState.ALLOCATION_REQUIRED) return BeginResult.WAITING_FOR_PERMISSION
+        } else {
+            check(current.instanceId == instance && current.source == ManagedLease.Source.MANAGER)
+            current.checkLease()
+        }
+        if (mode == ManagedMode.RUNNING) {
+            onProgress(3, 4, "サーバーを起動しています。")
+            checkNotNull(lease).runtime("start")
+        } else if (!checkNotNull(lease).offlineEditCandidate) {
+            onProgress(4, 4, "データを準備しました。初回はサーバーを起動して正常に停止した後に編集できます。")
+            return BeginResult.DATA_READY
+        }
+        onProgress(4, 4, "編集接続を確認しています。")
+        connect(instance, null, mode)
+        return BeginResult.CONNECT
     }
 
     /** 自身の停止中貸出だけを照合して返します。writerと元保存の未解決結果があれば送信しません。 */
@@ -141,20 +179,20 @@ class ManagedConnectionService(val profile: ConnectionProfile, private val clien
         onProgress: (Int, Int, String) -> Unit, fixedPlan: Pair<String, JsonObject>? = null): ManagedLease {
         val row = instances().single { it["instanceId"]?.jsonPrimitive?.content == instance }
         val current = lease
-        onProgress(1, 4, if (current == null) "貸出を取得しています。" else "保持貸出を照合しています。")
+        onProgress(1, 4, if (current == null) "テストサーバーの使用を開始しています。" else "使用中のテストサーバーを確認しています。")
         return if (current == null) {
             check(row["state"]?.jsonPrimitive?.content == "AVAILABLE" && row["owner"] == JsonNull)
             val preparation = fixedPlan ?: preset.preparation(row["generation"] != JsonNull)
             borrow(instance, preset.owner).also {
                 check(it.token["expectedGeneration"] == row["generation"]) { "借用時に世代が変わりました。準備を送信していません。同じ貸出を確認して返却してください。" }
-                onProgress(2, 4, "世代を初期化しています。完了まで数分かかります。")
+                onProgress(2, 4, "データを準備しています。完了まで数分かかります。")
                 it.prepareGeneration(preparation.first, preparation.second)
             }
         } else {
             check(current.source == ManagedLease.Source.MANAGER && current.instanceId == instance)
             val checked = current.checkLease()
             check(checked["state"]?.jsonPrimitive?.content in setOf("READY", "LEASED_STOPPED"))
-            onProgress(2, 4, "保持する世代を確認しています。")
+            onProgress(2, 4, "使用するデータを確認しています。")
             if (checked["generationBound"]?.jsonPrimitive?.boolean != true) {
                 val preparation = fixedPlan ?: preset.preparation(checked["generation"] != JsonNull)
                 current.prepareGeneration(preparation.first, preparation.second)
