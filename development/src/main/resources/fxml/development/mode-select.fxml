@@ -28,10 +28,10 @@
                 styleClass="button, btn-secondary, mode-select-button" text="オフラインモード"/>
     </VBox>
     <VBox maxWidth="500.0" styleClass="mode-card">
-        <Label styleClass="mode-card-title" text="管理テスト環境"/>
-        <Label styleClass="mode-card-description" text="取得済みの貸出へ接続し、世代・sessionを分離して編集します。SSH/SFTPは使用しません。" wrapText="true"/>
+        <Label styleClass="mode-card-title" text="開発用サーバーのデータを編集"/>
+        <Label styleClass="mode-card-description" text="接続先と目的を選んで開始します。サーバーを起動せずに編集することもできます。&#10;このPCだけで編集する場合は、オフラインモードを選んでください。" wrapText="true"/>
         <Button fx:id="managedButton" maxWidth="1.7976931348623157E308" onAction="#selectManaged"
-                styleClass="button, btn-secondary, mode-select-button" text="管理テスト環境へ接続"/>
+                styleClass="button, btn-secondary, mode-select-button" text="開発用サーバーに接続"/>
     </VBox>
 </VBox>
 </content>

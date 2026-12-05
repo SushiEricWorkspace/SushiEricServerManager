@@ -283,6 +283,97 @@ class ManagedConnectionServiceTest {
         } finally { fixture.service.lease?.abort() }
     }
 
+    @Test fun `一括開始は担当者待ちで止まり明示続行だけが同じ貸出を準備し新規データへ暗黙接続しない`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile)
+        val selected = ManagedPreparation.load(profile, profile.file.parent.parent.resolve("new-request.json"), "persistent-01")
+        val preset = ManagedServerPreset(profile.operator, selected.artifactId, 17, "")
+        val stages = mutableListOf<String>()
+        try {
+            fun begin(continuing: Boolean = false) = fixture.service.begin("persistent-01", ManagedMode.OFFLINE_PG,
+                preset, selected, "", null, continuing) { _, _, message -> stages += message }
+            assertEquals(ManagedConnectionService.BeginResult.WAITING_FOR_PERMISSION, begin())
+            assertEquals(listOf("acquire"), fixture.mutations())
+            val lease = fixture.service.lease!!
+            assertEquals(ManagedConnectionService.BeginResult.WAITING_FOR_PERMISSION, begin())
+            assertEquals(listOf("acquire"), fixture.mutations())
+            assertEquals(ManagedConnectionService.BeginResult.DATA_READY, begin(true))
+            assertSame(lease, fixture.service.lease)
+            assertEquals(listOf("acquire", "prepare"), fixture.mutations())
+            assertEquals(selected.artifactId, fixture.commands.single { it.first == "prepare" }.second["artifactId"]?.jsonPrimitive?.content)
+            assertEquals(17, fixture.commands.single { it.first == "prepare" }.second["seed"]?.jsonPrimitive?.int)
+            assertTrue(stages.any { it.contains("運用担当者の作業を待っています") })
+            assertTrue(stages.any { it.contains("準備したデータを確認") })
+            assertFailsWith<IllegalStateException> { fixture.service.connect("persistent-01", null, ManagedMode.OFFLINE_PG) }
+            assertFalse(fixture.mutations().any { it.startsWith("writer-") || it == "start" })
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    @Test fun `起動中を編集する一括開始は準備後の起動と接続を一度だけ続ける`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile)
+        val selected = ManagedPreparation.load(profile, profile.file.parent.parent.resolve("new-request.json"), "persistent-01")
+        val preset = ManagedServerPreset(profile.operator, selected.artifactId, 0, "")
+        try {
+            assertEquals(ManagedConnectionService.BeginResult.WAITING_FOR_PERMISSION,
+                fixture.service.begin("persistent-01", ManagedMode.RUNNING, preset, selected, "", null))
+            assertEquals(ManagedConnectionService.BeginResult.CONNECT,
+                fixture.service.begin("persistent-01", ManagedMode.RUNNING, preset, selected, "", null, true))
+            assertEquals(listOf("acquire", "prepare", "start"), fixture.mutations())
+            val lease = fixture.service.lease!!
+            assertEquals(ManagedMode.RUNNING, lease.connectionProfile(profile).mode)
+            lease.writerClosed()
+            assertEquals(ManagedConnectionService.BeginResult.CONNECT,
+                fixture.service.begin("persistent-01", ManagedMode.RUNNING, null, null, "", null))
+            assertEquals(listOf("acquire", "prepare", "start"), fixture.mutations())
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    @Test fun `保存済みデータからの一括開始は復元照合して起動せず編集接続へ進む`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile).apply { generation = JsonPrimitive("saved-generation") }
+        val selected = approved(profile)
+        try {
+            assertEquals(ManagedConnectionService.BeginResult.CONNECT,
+                fixture.service.begin("persistent-01", ManagedMode.OFFLINE_PG,
+                    ManagedServerPreset(profile.operator, selected.artifactId, 0, "trial"), selected, "", null))
+            assertEquals(listOf("acquire", "reset"), fixture.mutations())
+            assertEquals(selected.generation, fixture.generation.jsonPrimitive.content)
+            assertEquals(ManagedMode.OFFLINE_PG, fixture.service.lease!!.connectionProfile(profile, ManagedMode.OFFLINE_PG).mode)
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    @Test fun `待機後に準備ファイルが変わると続行を拒否し別の要求を作らない`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile)
+        val file = profile.file.parent.parent.resolve("new-request.json")
+        val selected = ManagedPreparation.load(profile, file, "persistent-01")
+        val preset = ManagedServerPreset(profile.operator, selected.artifactId, 0, "")
+        try {
+            fixture.service.begin("persistent-01", ManagedMode.OFFLINE_PG, preset, selected, "", null)
+            val original = file.toFile().readText()
+            file.toFile().writeText(original.replace("a".repeat(64), "b".repeat(64)))
+            assertFailsWith<IllegalArgumentException> {
+                fixture.service.begin("persistent-01", ManagedMode.OFFLINE_PG, preset, selected, "", null, true)
+            }
+            assertEquals(listOf("acquire"), fixture.mutations())
+            assertFalse(fixture.service.uncertain)
+        } finally { fixture.service.lease?.abort() }
+    }
+
+    @Test fun `一括開始の準備応答喪失をUNKNOWNとして保全し起動も再取得もしない`() = withFixture { profile, _ ->
+        val fixture = ButtonFixture(profile).apply { failPrepare = true }
+        val selected = approved(profile)
+        val preset = ManagedServerPreset(profile.operator, selected.artifactId, 0, "trial")
+        try {
+            assertFailsWith<SupervisorFailure> {
+                fixture.service.begin("persistent-01", ManagedMode.RUNNING, preset, selected, "", null)
+            }
+            assertFailsWith<IllegalStateException> {
+                fixture.service.begin("persistent-01", ManagedMode.RUNNING, preset, selected, "", null)
+            }
+            assertEquals(listOf("acquire", "reset"), fixture.mutations())
+            assertEquals(ManagedLease.State.UNKNOWN, fixture.service.lease!!.state)
+            assertTrue(ConnectionProfile.load(profile.file).pendingManagerOperation)
+        } finally { fixture.service.lease?.abort() }
+    }
+
     /** Managerの送信順と応答処理だけを検査します。PGの採用証明は実P受入で別に確認します。 */
     internal class ButtonFixture(profile: ConnectionProfile) {
         var state = "AVAILABLE"
