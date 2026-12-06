@@ -136,7 +136,7 @@ class ManagedLease internal constructor(
         check(!connectionTaken && !unresolvedOriginal) { "writerを終了してから起動・停止してください。" }
         val checked = checkLease()
         check(checked["generationBound"]?.jsonPrimitive?.boolean == true)
-        val payload = JsonObject(token + ("timeoutSeconds" to JsonPrimitive(120)))
+        val payload = JsonObject(token + ("timeoutSeconds" to JsonPrimitive(if (command == "start") 300 else 120)))
         val operation = operationId()
         try {
             journal(command, payload, operation, null)

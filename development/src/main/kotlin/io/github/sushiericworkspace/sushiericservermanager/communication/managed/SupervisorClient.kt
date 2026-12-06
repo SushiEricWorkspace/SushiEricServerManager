@@ -15,7 +15,7 @@ class CliSupervisorClient(private val root: Path, private val python: Path, priv
         }.toString().toByteArray(Charsets.UTF_8)
         if (envelope.size > IPC_LIMIT) throw SupervisorFailure("MESSAGE_TOO_LARGE", rejectedBeforeEffect = true)
         val offline = offlineTimeout(command, payload)
-        val timeout = offline?.plus(5) ?: when (command) { "prepare", "reset", "restore" -> 600; "start", "stop" -> 180; else -> 15 }
+        val timeout = offline?.plus(5) ?: when (command) { "prepare", "reset", "restore" -> 600; "start" -> 360; "stop" -> 180; else -> 15 }
         val arguments = listOf(cli.toString(), command, "--root", root.toString(),
             "--operation-id", operationId, "--payload-stdin", "--timeout-seconds", timeout.toString())
         return invokePython(python, arguments, payload, operationId, offline?.plus(15) ?: (timeout + 5))
