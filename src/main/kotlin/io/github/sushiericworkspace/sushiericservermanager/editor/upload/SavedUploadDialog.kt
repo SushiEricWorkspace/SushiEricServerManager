@@ -9,6 +9,7 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.merge.Conflict
 import io.github.sushiericworkspace.sushiericservermanager.editor.merge.DataFieldPath
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.EditorDocumentKey
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataDescriptors
+import io.github.sushiericworkspace.sushiericservermanager.editor.view.formatShopPriceSummary
 import javafx.beans.binding.Bindings
 import javafx.event.ActionEvent
 import javafx.event.EventHandler
@@ -145,11 +146,26 @@ internal class SavedUploadProgress(owner: Stage?, source: String = "") {
     private val scope = notifications.scope(source, "アップロード")
     private var operationNotice: NotificationState.Operation? = null
     private val requests = mutableMapOf<String, NotificationState.Operation>()
+    private val operations = mutableMapOf<String, SavedUploadOperation>()
+
+    private fun describeStepTarget(step: SavedUploadStep): String {
+        val id = step.destination?.let { "${step.key.id} → ${it.id}" } ?: step.key.id
+        if (step.key.category != "shops") return id
+        val saved = if (step.after == null && step.before != null) "削除" else formatShopPriceSummary(step.after)
+        val baseline = formatShopPriceSummary(step.before)
+        return "$id（保存値: $saved / 反映基準: $baseline）"
+    }
+
+    private fun operationSummary(operation: SavedUploadOperation): String =
+        operation.steps.joinToString("、", transform = ::describeStepTarget)
 
     @Synchronized fun attach(operation: SavedUploadOperation) {
         if (!running || operation.id == operationNotice?.scope?.target) return
         operationNotice?.let(notifications::finish)
-        operationNotice = notifications.start(scope.copy(target = operation.id), "upload:${operation.id}", "反映確認中")
+        operations[operation.id] = operation
+        val summary = operationSummary(operation)
+        val text = if (summary.isBlank()) "反映確認中" else "$summary｜反映確認中"
+        operationNotice = notifications.start(scope.copy(target = operation.id), "upload:${operation.id}", text)
         requests[operation.id] = operationNotice!!
     }
 
@@ -178,7 +194,11 @@ internal class SavedUploadProgress(owner: Stage?, source: String = "") {
     @Synchronized private fun requestCancel() {
         cancelled = true
         label.text = "取消を要求しました。進行中の反映確認が終わるまでお待ちください。"
-        operationNotice?.let { notifications.update(it, "取消要求済み・進行中の反映確認を待っています") }
+        operationNotice?.let { notice ->
+            val summary = operations[notice.scope.target]?.let(::operationSummary).orEmpty()
+            val prefix = if (summary.isBlank()) "" else "$summary｜"
+            notifications.update(notice, "${prefix}取消要求済み・進行中の反映確認を待っています")
+        }
     }
 
     fun show() {
@@ -192,8 +212,11 @@ internal class SavedUploadProgress(owner: Stage?, source: String = "") {
     @Synchronized fun update(operation: SavedUploadOperation) {
         if (!running) return
         val notice = requests[operation.id] ?: return
+        operations[operation.id] = operation
         val confirmed = operation.steps.count { it.state == SavedUploadState.CONFIRMED }
-        notice.let { notifications.update(it, if (cancelled) "取消要求済み・反映確認" else "反映確認", confirmed, operation.steps.size) }
+        val summary = operationSummary(operation)
+        val prefix = if (summary.isBlank()) "" else "$summary｜"
+        notice.let { notifications.update(it, prefix + if (cancelled) "取消要求済み・反映確認" else "反映確認", confirmed, operation.steps.size) }
         label.text = "反映確認 " + confirmed + " / " + operation.steps.size +
             if (cancelled) "（取消要求済み）" else ""
     }
@@ -208,9 +231,18 @@ internal class SavedUploadProgress(owner: Stage?, source: String = "") {
                 if (notifications.result(notice, "upload:$id", null))
                     notifications.toast(target, "全件の反映を確認しました", NotificationState.Severity.SUCCESS)
             } else {
-                val text = result?.steps?.joinToString("、") { "${it.key.id}: ${it.state.displayName}" }
-                    ?: "結果を確認できません。固定要求を保持し、読戻しで確認してください。"
-                notifications.result(notice, "upload:$id", text)
+                val unknown = result == null || result.needsReadback
+                val detail = when {
+                    result != null -> result.steps.joinToString("、") { "${describeStepTarget(it)}: ${it.state.displayName}" }
+                    else -> operations[id]?.steps?.joinToString("、") { "${describeStepTarget(it)}: 結果不明（読戻しが必要）" }
+                        ?: "結果不明"
+                }
+                val next = if (unknown) {
+                    "結果不明の要求は自動再送しません。「結果不明の要求を確認・照合…」から同じ要求を読戻しで確認してください。"
+                } else {
+                    "未反映です。内容を確認して「サーバーへ反映…」からやり直してください。"
+                }
+                notifications.result(notice, "upload:$id", "$detail｜$next")
             }
         }
         dialog.dialogPane.scene?.window?.removeEventFilter(WindowEvent.WINDOW_CLOSE_REQUEST, closeRequest)

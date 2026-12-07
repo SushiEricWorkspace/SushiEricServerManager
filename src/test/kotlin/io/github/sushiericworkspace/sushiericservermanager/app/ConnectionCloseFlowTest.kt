@@ -493,7 +493,7 @@ class ConnectionCloseFlowTest {
         fun imported() = (editingDataMap["imported"] as? MutableItemBaseData)?.editorMeta?.comment == listOf("取込")
         fun selectServerSource() {
             controller.actionButtonContainer.children.filterIsInstance<javafx.scene.control.MenuButton>()
-                .singleOrNull { it.text == "ローカル" }?.items?.get(1)?.fire()
+                .singleOrNull { it.text == "このPCの独立データ" }?.items?.get(1)?.fire()
         }
         fun serverSourceReady() = dataService.isRemote && !controller.loadingRunning && !closeBusy
         override fun setupSidebar(container: VBox, selectId: String?) {

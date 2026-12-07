@@ -2,6 +2,7 @@ package io.github.sushiericworkspace.sushiericservermanager.editor.upload
 
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
 import io.github.sushiericworkspace.sushiericdatamodel.data.item.model.mutable.MutableItemBaseData
+import io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.mutable.MutableShopProductData
 import io.github.sushiericworkspace.sushiericservermanager.app.*
 import io.github.sushiericworkspace.sushiericservermanager.app.workspace.*
 import io.github.sushiericworkspace.sushiericservermanager.config.WorkspaceFeature
@@ -34,6 +35,215 @@ import kotlin.test.*
 class UploadWorkspacePanelsTest {
     @TempDir lateinit var directory: File
 
+    @Test fun `接続先の商品行に開くとID変更があり編集用一覧を必要としない`() = fixture { f ->
+        fx {
+            assertFalse(f.stage.scene.root.lookupAll(".titled-pane").filterIsInstance<TitledPane>()
+                .single { it.text == "別の宛先へコピー（送信予約）" }.isExpanded)
+            val server = tree(f, false)
+            val row = nodes(server.root).single { it.value.key.category == "items" && it.value.key.id == "one" && !it.value.directory }
+            server.scrollTo(server.getRow(row)); f.stage.scene.root.applyCss(); f.stage.scene.root.layout()
+            val cell = server.lookupAll(".tree-cell").filterIsInstance<TreeCell<*>>().single { it.treeItem === row }
+            val menu = assertNotNull(cell.contextMenu)
+            assertEquals(listOf("開く", "IDを変更"), menu.items.map { it.text })
+            menu.items.first().fire()
+        }
+        await { fx { f.hasView() && !f.view.sourceSwitchBusy && f.view.inputFocused() != null && f.view.field.text == "server" } }
+        fx { assertEquals("server", f.view.field.text); assertFalse(f.main.sidebarContainer.isVisible) }
+        fx {
+            f.renameTo = "renamed"
+            val row = tree(f, false).lookupAll(".tree-cell").filterIsInstance<TreeCell<*>>()
+                .single { (it.item as? UploadWorkspacePanels.Entry)?.key?.let { key -> key.category == "items" && key.id == "one" } == true }
+            row.contextMenu.items.last().fire()
+        }
+        await { fx { "renamed" in f.view.openDocumentIds(f.service.documentSource, "items") } }
+        fx { assertFalse(f.main.sidebarContainer.isVisible) }
+        assertIs<StoreResult.Success<MutableItemBaseData>>(f.remote.files.load(f.service.items.descriptor, "one"))
+        assertIs<StoreResult.Failure>(f.remote.files.load(f.service.items.descriptor, "renamed"))
+        assertEquals(0, f.remote.writes)
+    }
+
+    @Test fun `保存済みの作業コピーは変更マークが消えてもサーバー未反映と表示する`() = fixture { f ->
+        open(f, f.service.documentSource, "one")
+        fx { edit(f.view.field, "31") }
+        val saved = CompletableFuture<EditorView.SaveOutcome>()
+        fx { f.view.onSave("one") { saved.complete(it) } }
+        assertEquals(EditorView.SaveOutcome.SAVED, saved.get(15, TimeUnit.SECONDS))
+        fx {
+            val labels = f.main.idTabContainer.lookupAll(".label").filterIsInstance<Label>().map { it.text }
+            assertTrue(labels.any { it.contains("このPCに保存済み・サーバー未反映") }, labels.toString())
+        }
+        assertEquals(0, f.remote.writes)
+        assertTrue(readPlan(f).groups.isEmpty())
+    }
+
+    @Test fun `商品価格31が保存済みで基準22に未反映と表示し商品行からID変更を保留する`() = fixture { f ->
+        val item = assertIs<StoreResult.Success<MutableItemBaseData>>(f.remote.files.load(f.service.items.descriptor, "one")).value
+        val product = MutableShopProductData("fixture.apple", item.internalId, 22L)
+        assertIs<StoreResult.Success<*>>(f.remote.files.save(f.service.shops.descriptor, product.id, product))
+        val opened = CompletableFuture<Boolean>()
+        fx { EditorWindowManager.openDocument(f.service.shops.documentKey(product.id)) { opened.complete(it) } }
+        assertTrue(opened.get(15, TimeUnit.SECONDS), fx { f.main.shortcutRoot.lookupAll(".label").filterIsInstance<Label>().map { it.text }.toString() })
+        fx { edit(f.shop.field, "31") }
+        val saved = CompletableFuture<EditorView.SaveOutcome>()
+        fx { f.shop.onSave(product.id) { saved.complete(it) } }
+        assertEquals(EditorView.SaveOutcome.SAVED, saved.get(15, TimeUnit.SECONDS))
+        fx {
+            val text = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+            assertTrue(text.contains("fixture.apple")); assertTrue(text.contains("このPCに保存済み・サーバー未反映"))
+            assertTrue(text.contains("このPC保存値: 購入価格 31"), text)
+            assertTrue(text.contains("反映基準: 購入価格 22"), text)
+        }
+        assertEquals(0, f.remote.writes); assertTrue(readPlan(f).groups.isEmpty())
+        fx {
+            val server = tree(f, false)
+            nodes(server.root).single { it.value.key.category == "shops" && it.value.directory && it.value.key.id == "fixture" }.isExpanded = true
+            val row = nodes(server.root).single { it.value.key.category == "shops" && !it.value.directory && it.value.key.id == product.id }
+            server.scrollTo(server.getRow(row)); f.stage.scene.root.applyCss(); f.stage.scene.root.layout()
+            val cell = server.lookupAll(".tree-cell").filterIsInstance<TreeCell<*>>().single { it.treeItem === row }
+            f.renameTo = "pear"
+            cell.contextMenu.items.last().fire()
+        }
+        await { fx { "fixture.pear" in f.shop.openDocumentIds(f.service.documentSource, "shops") } }
+        assertEquals(0, f.remote.writes)
+        assertIs<StoreResult.Failure>(f.remote.files.load(f.service.shops.descriptor, "fixture.pear"))
+        assertTrue(readPlan(f).groups.isEmpty())
+    }
+
+    @Test fun `空や破損した商品YAMLでもrefreshDocumentStatusが例外を出さず凍結設定まで完了する`() = fixture { f ->
+        val key = f.service.shops.documentKey("fixture.apple")
+        val opened = CompletableFuture<Boolean>()
+        fx { EditorWindowManager.openDocument(key) { opened.complete(it) } }
+        assertTrue(opened.get(15, TimeUnit.SECONDS))
+        val statesField = EditorView::class.java.getDeclaredField("localDocumentStates").apply { isAccessible = true }
+        val refreshUploadUi = EditorView::class.java.getDeclaredMethod("refreshUploadUi").apply { isAccessible = true }
+        for (broken in listOf("", "# comment only", "- list\n- item", "purchase-price: [broken")) {
+            fx {
+                @Suppress("UNCHECKED_CAST")
+                val states = statesField.get(f.shop) as MutableMap<EditorDocumentKey, LocalDocumentRecord>
+                val current = assertNotNull(states[key])
+                states[key] = current.copy(saved = broken, baseline = broken, baselineKnown = true)
+                f.service.uploadingDocuments.add(key)
+                try {
+                    refreshUploadUi.invoke(f.shop)
+                    val text = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+                    assertTrue(text.contains("価格を読めません"), "broken=$broken text=$text")
+                    assertTrue(f.main.documentFrozen, "documentFrozenが設定されること: broken=$broken")
+                } finally {
+                    f.service.uploadingDocuments.remove(key)
+                }
+            }
+        }
+    }
+
+    @Test fun `読込中や読込失敗およびrecord不在では保存済み未反映と未保存の矛盾表示を出さない`() = fixture { f ->
+        open(f, f.service.documentSource, "one")
+        val key = f.service.items.documentKey("one")
+        val statesField = EditorView::class.java.getDeclaredField("localDocumentStates").apply { isAccessible = true }
+        val validationField = EditorView::class.java.getDeclaredField("sidebarValidation").apply { isAccessible = true }
+        val refreshStatus = EditorView::class.java.getDeclaredMethod("refreshDocumentStatus").apply { isAccessible = true }
+        fx {
+            @Suppress("UNCHECKED_CAST")
+            val states = statesField.get(f.view) as MutableMap<EditorDocumentKey, LocalDocumentRecord>
+            @Suppress("UNCHECKED_CAST")
+            val validation = validationField.get(f.view) as MutableMap<String, SidebarValidationStatus>
+            states.remove(key)
+
+            validation["one"] = SidebarValidationStatus.CHECKING
+            f.main.showLoading("読込テスト")
+            refreshStatus.invoke(f.view)
+            val loadingText = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+            assertTrue(loadingText.contains("読込中"), loadingText)
+            assertFalse(loadingText.contains("このPCに保存済み・サーバー未反映"), loadingText)
+
+            f.main.finishLoading()
+            validation["one"] = SidebarValidationStatus.FAILED
+            refreshStatus.invoke(f.view)
+            val failedText = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+            assertTrue(failedText.contains("読込失敗"), failedText)
+            assertFalse(failedText.contains("このPCに保存済み・サーバー未反映"), failedText)
+
+            validation.remove("one")
+            refreshStatus.invoke(f.view)
+            val emptyText = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+            assertFalse(emptyText.contains("このPCに保存済み・サーバー未反映"), emptyText)
+        }
+    }
+
+    @Test fun `反映中と結果不明の文書ではツリー行のIDを変更が無効になる`() = fixture { f ->
+        val key = f.service.items.documentKey("one")
+        fx {
+            val server = tree(f, false)
+            val row = nodes(server.root).single { it.value.key == key && !it.value.directory }
+            server.scrollTo(server.getRow(row)); f.stage.scene.root.applyCss(); f.stage.scene.root.layout()
+            val cell = server.lookupAll(".tree-cell").filterIsInstance<TreeCell<*>>().single { it.treeItem === row }
+            val menu = assertNotNull(cell.contextMenu)
+            val renameItem = menu.items.single { it.text == "IDを変更" }
+
+            fun triggerShowing() { menu.onShowing.handle(javafx.stage.WindowEvent(f.stage, javafx.stage.WindowEvent.WINDOW_SHOWING)) }
+
+            triggerShowing()
+            assertFalse(renameItem.isDisable)
+
+            f.service.uploadingDocuments.add(key)
+            try {
+                triggerShowing()
+                assertTrue(renameItem.isDisable)
+            } finally { f.service.uploadingDocuments.remove(key) }
+
+            triggerShowing()
+            assertFalse(renameItem.isDisable)
+
+            f.service.unresolvedUploadDocuments.add(key)
+            try {
+                triggerShowing()
+                assertTrue(renameItem.isDisable)
+            } finally { f.service.unresolvedUploadDocuments.remove(key) }
+
+            triggerShowing()
+            assertFalse(renameItem.isDisable)
+        }
+    }
+
+    @Test fun `予約承認時に折りたたまれたplanPaneが展開される`() = fixture { f ->
+        fx {
+            val planPane = f.stage.scene.root.lookupAll(".titled-pane").filterIsInstance<TitledPane>()
+                .single { it.text == "別の宛先へコピー（送信予約）" }
+            assertFalse(planPane.isExpanded)
+            val local = tree(f, true)
+            val server = tree(f, false)
+            local.selectionModel.clearSelection()
+            local.selectionModel.select(nodes(local.root).first { it.value.key.category == "items" && it.value.key.id == "one" })
+            server.selectionModel.select(nodes(server.root).first { it.value.key.category == "items" && it.value.directory && it.value.key.id == "event" })
+            (f.stage.scene.root.lookup("#upload-reserve-selection") as Button).fire()
+        }
+        await { readPlan(f).groups.size == 1 }; idle(f)
+        fx {
+            val planPane = f.stage.scene.root.lookupAll(".titled-pane").filterIsInstance<TitledPane>()
+                .single { it.text == "別の宛先へコピー（送信予約）" }
+            assertTrue(planPane.isExpanded)
+        }
+    }
+
+    @Test fun `予約なしの単件反映が完了してから反映済みを表示する`() = fixture { f ->
+        open(f, f.service.documentSource, "one")
+        fx { edit(f.view.field, "31") }
+        val saved = CompletableFuture<EditorView.SaveOutcome>()
+        fx { f.view.onSave("one") { saved.complete(it) } }
+        assertEquals(EditorView.SaveOutcome.SAVED, saved.get(15, TimeUnit.SECONDS))
+        assertEquals(0, f.remote.writes)
+        fx { f.view.onUploadSaved() }
+        await { f.remote.writes == 1 }; idle(f)
+        await { fx { !f.view.sourceSwitchBusy } }
+        fx { assertTrue((f.main.idTabContainer.lookup("#editor-document-status") as Label).text.contains("｜反映済み")) }
+        assertEquals("31", assertIs<StoreResult.Success<MutableItemBaseData>>(f.remote.files.load(f.service.items.descriptor, "one")).value.display.displayName)
+        val savedAgain = CompletableFuture<EditorView.SaveOutcome>()
+        fx { edit(f.view.field, "42"); f.view.onSave("one") { savedAgain.complete(it) } }
+        assertEquals(EditorView.SaveOutcome.SAVED, savedAgain.get(15, TimeUnit.SECONDS))
+        fx { assertTrue((f.main.idTabContainer.lookup("#editor-document-status") as Label).text.contains("このPCに保存済み・サーバー未反映")) }
+        assertEquals(1, f.remote.writes)
+        assertTrue(readPlan(f).groups.isEmpty())
+    }
+
     @Test fun `左右同IDの文書を既存Viewで切り替えて入力とUndoを保存元別に保持する`() = fixture { f ->
         open(f, EditorDocumentSource.Local, "one")
         fx { assertEquals("local", f.view.field.text); edit(f.view.field, "local dirty") }
@@ -43,7 +253,7 @@ class UploadWorkspacePanelsTest {
         fx {
             assertEquals("local dirty", f.view.field.text)
             assertTrue(f.view.onUndo()); assertEquals("local", f.view.field.text)
-            assertTrue(f.main.idTabContainer.lookupAll(".label").filterIsInstance<Label>().any { it.text.contains("ローカル / one") })
+            assertTrue(f.main.idTabContainer.lookupAll(".label").filterIsInstance<Label>().any { it.text.contains("独立データ / one") })
         }
         open(f, f.service.documentSource, "one")
         fx { assertEquals("server dirty", f.view.field.text); assertTrue(f.view.onUndo()); assertEquals("server", f.view.field.text) }
@@ -91,6 +301,8 @@ class UploadWorkspacePanelsTest {
             fx {
                 val keys = f.service.uploadingDocuments.toSet()
                 assertEquals(setOf(f.service.localService.items.documentKey("one"), f.service.items.documentKey("event.one")), keys)
+                assertTrue((f.main.idTabContainer.lookup("#editor-document-status") as Label).text.contains("反映確認中"))
+                assertTrue((f.main.idTabContainer.lookup("#editor-document-status") as Label).text.contains("再反映は停止中"))
             }
             open(f, EditorDocumentSource.Local, "other")
             fx { assertFalse(f.main.mainContentContainer.isDisabled); edit(f.view.field, "other dirty"); assertTrue(f.view.onUndo()) }
@@ -172,7 +384,11 @@ class UploadWorkspacePanelsTest {
         assertNotNull(request)
         val before = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value.uploads.single()
         assertTrue(before.needsReadback); assertEquals(1, f.remote.writes)
-        fx { assertTrue(f.main.mainContentContainer.isDisabled); assertTrue(f.service.unresolvedUploadDocuments.isNotEmpty()) }
+        fx {
+            assertTrue(f.main.mainContentContainer.isDisabled); assertTrue(f.service.unresolvedUploadDocuments.isNotEmpty())
+            val status = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+            assertTrue(status.contains("結果不明")); assertTrue(status.contains("同じ要求")); assertTrue(status.contains("再送はしません"))
+        }
         f.remote.readFailed = false; f.remote.unknown = false; f.requestToSelect = request
         fx { groupList(f).selectionModel.select(0); button(f, "同じ要求を読戻し").fire() }
         idle(f)
@@ -220,6 +436,8 @@ class UploadWorkspacePanelsTest {
         await { fx { groupList(f).items.size == 3 } }
         val ids = seeded.groups.map { it.id }
         fun drop(source: String, target: String) = fx {
+            (f.stage.scene.root.lookupAll(".titled-pane").filterIsInstance<TitledPane>()
+                .single { it.text == "別の宛先へコピー（送信予約）" }).isExpanded = true
             val list = groupList(f)
             f.stage.scene.root.applyCss(); f.stage.scene.root.layout()
             val cell = list.lookupAll(".list-cell").filterIsInstance<ListCell<*>>().single { (it.item as? UploadPlanGroup)?.id == target }
@@ -426,6 +644,7 @@ class UploadWorkspacePanelsTest {
         lateinit var stage: Stage
         lateinit var main: MainController
         lateinit var view: View
+        lateinit var shop: ShopView
         lateinit var timer: Timeline
         fun hasView(): Boolean = ::view.isInitialized
         val responses = mutableListOf<Pair<DialogPane, ButtonBar.ButtonData>>()
@@ -435,6 +654,25 @@ class UploadWorkspacePanelsTest {
         var created = 0
         var cancel = false
         var requestToSelect: String? = null
+        var renameTo: String? = null
+    }
+    private class ShopView(main: MainController, service: EditorDataService) :
+        EditorView<MutableShopProductData>(main, service, service.shops) {
+        lateinit var field: TextField
+        override fun setupSidebar(container: VBox, selectId: String?) {
+            loadSidebar({}, { ids, _ ->
+                registeredSidebarIds.clear(); registeredSidebarIds.addAll(ids)
+                restoreDocumentTabs(ids, selectId)?.let(::selectTab)
+            })
+        }
+        override fun setupMainContent(selectData: MutableShopProductData) {
+            field = TextField(selectData.purchasePrice.toString()).apply {
+                textProperty().addListener { _, _, value -> selectData.purchasePrice = value.toLongOrNull() }
+            }
+            main.mainContentContainer.children.setAll(field)
+        }
+        override fun resolveSaveConflict(dataId: String, originalData: MutableShopProductData,
+            currentData: MutableShopProductData, serverData: MutableShopProductData) = currentData
     }
     private fun fixture(cleanupIdle: (Fixture) -> Unit = ::idle, action: (Fixture) -> Unit) {
         startFx()
@@ -446,6 +684,9 @@ class UploadWorkspacePanelsTest {
             assertIs<StoreResult.Success<*>>(remote.files.save(service.items.descriptor, id,
                 service.items.createDefault(id).apply { display.displayName = "server" }))
         }
+        val referencedItem = assertIs<StoreResult.Success<MutableItemBaseData>>(remote.files.load(service.items.descriptor, "one")).value
+        assertIs<StoreResult.Success<*>>(remote.files.save(service.shops.descriptor, "fixture.apple",
+            MutableShopProductData("fixture.apple", referencedItem.internalId, 22L)))
         for (path in listOf("event", "other")) assertIs<StoreResult.Success<*>>(remote.files.createDirectory(service.items.descriptor, path))
         val connection = object : EditorConnection {
             override val contextName = "in-process plan fixture"
@@ -462,11 +703,22 @@ class UploadWorkspacePanelsTest {
                     FXMLLoader(javaClass.getResource(AppScreen.BASE.fxml!!))) { main ->
                     f.created++; f.main = main; View(main, service).also { f.view = it }
                 }
+                if (feature == WorkspaceFeature.SHOP_EDITOR) EditorWindowManager.openEditor(feature, "Shop",
+                    FXMLLoader(javaClass.getResource(AppScreen.BASE.fxml!!))) { main ->
+                    f.main = main; ShopView(main, service).also { f.shop = it }
+                }
             }, { true }, {})
             frame.center = workspace
             f.stage = Stage().apply { scene = Scene(frame, 1400.0, 900.0); show() }
             f.timer = Timeline(KeyFrame(Duration.millis(20.0), {
                 if (f.diagnostic) observe(f, "pulse")
+                f.renameTo?.let { name ->
+                    Window.getWindows().filterIsInstance<Stage>().firstOrNull { it.owner === f.stage && it.title == "IDを変更" }?.let { input ->
+                        (input.scene.root.lookup(".text-field") as TextField).text = name
+                        input.scene.root.lookupAll(".button").filterIsInstance<Button>().single { it.text == "決定" }.fire()
+                        f.renameTo = null
+                    }
+                }
                 Window.getWindows().toList().filter { (it as? Stage)?.owner === f.stage }
                     .mapNotNull { it.scene?.root as? DialogPane }.forEach { pane ->
                     if (f.responses.none { it.first === pane } && f.queuedResponses.add(pane)) Platform.runLater {
@@ -551,6 +803,8 @@ class UploadWorkspacePanelsTest {
             if (WorkspaceManager.requireWorkspace().uploadRunning || f.queuedResponses.isNotEmpty() ||
                 Window.getWindows().any { it.scene?.root is DialogPane }) return@fx false
             val local = tree(f, true); val server = tree(f, false)
+            (f.stage.scene.root.lookupAll(".titled-pane").filterIsInstance<TitledPane>()
+                .single { it.text == "別の宛先へコピー（送信予約）" }).isExpanded = true
             local.selectionModel.clearSelection()
             ids.forEach { id -> local.selectionModel.select(nodes(local.root).first { it.value.key.category == "items" && it.value.key.id == id }) }
             server.selectionModel.select(nodes(server.root).first { it.value.key.category == "items" && it.value.directory && it.value.key.id == destination })

@@ -47,7 +47,7 @@ object EditorWindowManager {
 
     /** 機能の起動後、同じViewへ保存元を含む文書を渡します。 */
     internal fun openDocument(key: EditorDocumentKey,
-        save: Boolean = false, completed: (Boolean) -> Unit = {}) {
+        save: Boolean = false, rename: Boolean = false, completed: (Boolean) -> Unit = {}) {
         val feature = when (key.category) {
             "items" -> WorkspaceFeature.ITEM_EDITOR
             "ores" -> WorkspaceFeature.ORE_EDITOR
@@ -60,6 +60,7 @@ object EditorWindowManager {
         workspace.openDocumentFeature(feature)
         val view = activeEditors[feature] ?: run { completed(false); return }
         view.openDocument(key) { opened ->
+            if (opened && rename) view.requestRename(key.id)
             if (!opened || !save) completed(opened)
             else view.onSave(key.id) { outcome -> completed(outcome in setOf(EditorView.SaveOutcome.SAVED,
                 EditorView.SaveOutcome.SAVED_WITH_ERRORS, EditorView.SaveOutcome.NOTHING_TO_SAVE)) }

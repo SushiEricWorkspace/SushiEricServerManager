@@ -253,11 +253,14 @@ internal class AppFrame(private val screen: AppScreen, content: Parent) : Border
                 notice.scope.source.startsWith("server-") -> "接続先"
                 notice.scope.source.startsWith("local → server-") -> "ローカル → 接続先"
                 else -> notice.scope.source
-            }, notice.scope.feature, notice.scope.target)
-                .filter { it.isNotBlank() }.joinToString(" / ")
+            }, notice.scope.feature, notice.scope.target.takeUnless { notice.scope.feature == "アップロード" })
+                .filterNotNull().filter { it.isNotBlank() }.joinToString(" / ")
+            val detail = if (notice.scope.feature == "アップロード" && notice.scope.target.isNotBlank()) {
+                "${notice.text}（要求ID: ${notice.scope.target}）"
+            } else notice.text
             HBox(8.0).apply {
                 styleClass.addAll("notification-row", "notification-${notice.severity.name.lowercase()}")
-                val label = Label("$target: ${notice.text}").apply { isWrapText = true; maxWidth = Double.MAX_VALUE }
+                val label = Label("$target: $detail").apply { isWrapText = true; maxWidth = Double.MAX_VALUE }
                 HBox.setHgrow(label, Priority.ALWAYS)
                 notice.progress?.let { children.add(ProgressIndicator(it).apply { prefWidth = 22.0; prefHeight = 22.0 }) }
                 children.add(label)

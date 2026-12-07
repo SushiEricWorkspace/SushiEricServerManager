@@ -2,6 +2,7 @@ package io.github.sushiericworkspace.sushiericservermanager.editor.upload
 
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.*
 import io.github.sushiericworkspace.sushiericdatamodel.database.run.*
+import io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.mutable.MutableShopProductData
 import io.github.sushiericworkspace.sushiericservermanager.communication.managed.*
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.*
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.*
@@ -285,6 +286,38 @@ class ManagedOfflineReadbackTest {
         assertEquals(1, f.peer.calls.count { it.first == "writer-open" })
         assertFalse(f.peer.calls.any { it.first.startsWith("monitor-") })
         assertTrue(f.store.isWritable)
+    }
+
+    @Test fun `保存価格31と取得基準22の単件反映は予約なしでfake Pまで到達する`() = withFixture { f ->
+        f.peer.failEdit = false
+        val item = f.service.items.createDefault("apple")
+        f.peer.bootstrapItems = mapOf("apple.yml" to f.service.items.encodeDocument(item))
+        f.peer.product = f.peer.product.copy(definition = f.peer.product.definition.copy(purchasePrice = 22, itemInternalId = item.internalId.value))
+        val access = f.service.shops
+        val initial = assertIs<StoreResult.Success<Pair<MutableShopProductData, LocalDocumentRecord>>>(
+            access.observeStore("fixture.apple")).value
+        val saved = assertIs<StoreResult.Success<LocalDocumentRecord>>(access.saveLocalDocument("fixture.apple",
+            initial.first.apply { purchasePrice = 31 }, emptyMap(),
+            versions = mapOf("fixture.apple" to LocalDocumentVersion(initial.second.key, initial.second.revision)))).value
+        assertEquals(true, saved.unreflected); assertFalse(saved.unsaved)
+        val planner = SavedUploadPlanner(f.service, f.service)
+        val prepared = planner.preview(listOf(SavedUploadSelection(saved.key)))
+        val preview = assertIs<StoreResult.Success<SavedUploadPreview>>(prepared, prepared.toString()).value
+        val built = planner.build(preview, emptyMap())
+        val operation = assertIs<StoreResult.Success<SavedUploadOperation>>(built, built.toString()).value
+        val request = assertNotNull(operation.steps.single().productRequest)
+        val change = assertIs<HostProductChange.Save>((request.action as HostAdapterAction.Edit).products.single())
+        assertEquals(31L, change.definition.purchasePrice)
+        assertEquals(HostStockEdit.Unchanged, change.stock)
+        assertEquals(22L, f.peer.product.definition.purchasePrice)
+        assertTrue(f.peer.calls.none { it.first == "writer-io" && it.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host-edit") })
+        val result = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(f.service, f.service).execute(operation)).value
+        assertTrue(result.complete)
+        val after = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value.documents.single { it.key == saved.key }
+        assertEquals(false, after.unreflected)
+        assertEquals(31L, f.peer.product.definition.purchasePrice)
+        assertEquals(HostCurrentStock(7, 3), f.peer.product.stock)
+        assertTrue(assertIs<StoreResult.Success<UploadPlan>>(UploadPlanService(f.service).read()).value.groups.isEmpty())
     }
 
     @Test fun `元要求のdeadlineとraw本文をlookupへ維持しhash用途を分ける`() = withFixture { f ->
@@ -665,13 +698,14 @@ class ManagedOfflineReadbackTest {
         var listFailurePath: String? = null
         var oversizeRead = false
         var failEdit = true
+        var bootstrapItems: Map<String, String> = emptyMap()
         var outcome = PostgresOfflineLookupOutcome.COMPLETE
         var bad = ""
         private var resource = "OPEN"
         private var revision = 5L
         private var run = "a".repeat(64)
         private var access = "edit"
-        private val product = HostProductRead("fixture.apple", HostDefinition(UUID.randomUUID().toString(), purchasePrice = 10), "a".repeat(64), HostCurrentStock(7, 3))
+        var product = HostProductRead("fixture.apple", HostDefinition(UUID.randomUUID().toString(), purchasePrice = 10), "a".repeat(64), HostCurrentStock(7, 3))
 
         override fun request(command: String, payload: JsonObject, operationId: String): JsonObject {
             calls += command to payload
@@ -706,6 +740,8 @@ class ManagedOfflineReadbackTest {
                         val path = message.getValue("path").jsonPrimitive.content
                         if (path == listFailurePath) throw SupervisorFailure("PATH_DENIED", rejectedBeforeEffect = true)
                         val entries = when (path) {
+                            "item_data/stats" -> bootstrapItems.keys.map { it to false }
+                            "ore_data/ores", "recipe_data" -> emptyList()
                             "shop_data" -> listOf("fixture" to true, "root.yml" to false, "hidden.json" to false, ".." to true)
                             "shop_data/fixture" -> listOf("apple.yml" to false, "nested" to true, "invalid.part.yml" to false,
                                 "readme.txt" to false, "../outside" to true, "." to true)
@@ -717,6 +753,9 @@ class ManagedOfflineReadbackTest {
                                 entries.forEach { (name, directory) -> add(buildJsonObject { put("name", name); put("isDirectory", directory) }) }
                             }
                         }
+                    }
+                    if (message["action"] == JsonPrimitive("read")) return buildJsonObject {
+                        put("text", bootstrapItems.getValue(message.getValue("path").jsonPrimitive.content.removePrefix("item_data/stats/")))
                     }
                     val request = HostAdapterCodec.decodeRequest(message.getValue("requestJson").jsonPrimitive.content.encodeToByteArray())
                     if (message["action"]?.jsonPrimitive?.content == "host-lookup") {
@@ -735,7 +774,12 @@ class ManagedOfflineReadbackTest {
                             put("code", "RESPONSE_TOO_LARGE"); put("completed", true); put("responseAvailable", false)
                         }
                         if (edit && failEdit) throw SupervisorFailure("RESULT_UNKNOWN")
-                        if (edit) { run = "c".repeat(64); revision += 2 }
+                        if (edit) {
+                            run = "c".repeat(64); revision += 2
+                            (request.action as HostAdapterAction.Edit).products.filterIsInstance<HostProductChange.Save>().forEach {
+                                product = product.copy(id = it.id, definition = it.definition)
+                            }
+                        }
                         buildJsonObject { addBody(this, "hostResponse", PostgresWriterCodec.encodeResponse(PostgresWriterResponse(
                             status = if (edit) PostgresWriterStatus.SAVED else PostgresWriterStatus.READ, sessionUuid = session,
                             requestId = request.requestId, runSha256 = run, stateRevision = revision,

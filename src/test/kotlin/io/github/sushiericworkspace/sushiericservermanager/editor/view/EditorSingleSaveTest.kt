@@ -1032,7 +1032,7 @@ class EditorSingleSaveTest {
     private fun selectSource(fixture: Fixture<*>, remote: Boolean) {
         fx {
             val menu = fixture.main.actionButtonContainer.children.filterIsInstance<javafx.scene.control.MenuButton>().last()
-            menu.items.single { it.text == if (remote) "サーバーの作業コピー" else "ローカル" }.fire()
+            menu.items.single { it.text == if (remote) "接続先から取得した作業コピー" else "このPCの独立データ" }.fire()
         }
         awaitIdle(fixture)
         assertEquals(if (remote) fixture.service.documentSource else fixture.service.localService.documentSource,
