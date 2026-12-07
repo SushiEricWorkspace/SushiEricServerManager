@@ -1,5 +1,6 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.service
 
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostDirectoryScope
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreError
 import io.github.sushiericworkspace.sushiericservermanager.editor.upload.SavedUploadOperation
 import io.github.sushiericworkspace.sushiericservermanager.editor.upload.savedUploadFingerprint
@@ -69,6 +70,7 @@ internal data class LocalDocumentSnapshot(
     val directoryRevisions: Map<String, Long> = emptyMap(),
     val initializedCategories: Set<String> = emptySet(),
     val directoryBaselines: Map<String, Set<String>> = emptyMap(),
+    val directoryManifests: Map<String, List<HostDirectoryScope>> = emptyMap(),
     val uploads: List<SavedUploadOperation> = emptyList()
 )
 
@@ -107,6 +109,7 @@ internal class LocalDocumentRepository(
         expectedDirectories: Map<String, Long> = emptyMap(),
         initializeCategories: Set<String> = emptySet(),
         directoryBaselines: Map<String, Set<String>> = emptyMap(),
+        directoryManifests: Map<String, List<HostDirectoryScope>> = emptyMap(),
         upload: SavedUploadOperation? = null,
         expectedUploadRevision: Long = 0,
         uploadOwner: String? = null
@@ -136,7 +139,7 @@ internal class LocalDocumentRepository(
                         check(expected[change.key] == revision) { "文書が更新されています。最新の編集内容から保存してください。" }
                         records[change.key] = change.copy(revision = revision + 1)
                     }
-                    val directoryChanges = directories.keys + directoryBaselines.keys
+                    val directoryChanges = directories.keys + directoryBaselines.keys + directoryManifests.keys
                     directoryChanges.forEach { category ->
                         check(expectedDirectories[category] == (current.directoryRevisions[category] ?: 0L)) {
                             "ディレクトリが更新されています。最新の一覧から再操作してください。"
@@ -148,6 +151,7 @@ internal class LocalDocumentRepository(
                             (current.directoryRevisions[it] ?: 0L) + 1
                         }, initializedCategories = current.initializedCategories + initializeCategories,
                         directoryBaselines = current.directoryBaselines + directoryBaselines,
+                        directoryManifests = current.directoryManifests + directoryManifests,
                         uploads = uploads.values.toList())
                     publishGeneration(next)
                     next

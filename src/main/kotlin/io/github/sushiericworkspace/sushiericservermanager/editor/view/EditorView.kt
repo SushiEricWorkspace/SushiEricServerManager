@@ -2702,7 +2702,8 @@ abstract class EditorView<T : ManagedData<T, *>>(
         main.showOperation("確認した取得基準をローカルへ保持しています")
         dataService.submitIo {
             when (val accepted = dataAccess.acceptFetched(records, snapshot.data, editing, ids,
-                snapshot.directories.takeIf { selectedId == null })) {
+                snapshot.directories.takeIf { selectedId == null },
+                snapshot.directoryManifests.takeIf { selectedId == null })) {
                 is StoreResult.Failure -> accepted
                 is StoreResult.Success -> StoreResult.Success(accepted.value to accepted.value.mapNotNull { record ->
                     record.saved?.let { record.key.id to dataAccess.decodeDocument(record.key.id, it) }

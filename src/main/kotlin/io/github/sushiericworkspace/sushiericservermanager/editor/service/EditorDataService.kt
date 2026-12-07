@@ -1,5 +1,6 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.service
 
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostDirectoryScope
 import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopEditorStore
 import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopSaveSession
 import io.github.sushiericworkspace.sushiericservermanager.editor.shop.SelectedShopTransport
@@ -458,7 +459,8 @@ class EditorDataService(
             fetched: Map<String, T>,
             editing: Map<String, T>,
             ids: Set<String>,
-            directories: List<String>? = null
+            directories: List<String>? = null,
+            directoryManifests: List<HostDirectoryScope>? = null
         ): StoreResult<List<LocalDocumentRecord>> = synchronized(ioLock) {
             val category = dataType.categoryDirName
             val records = previous.documents.filter { it.key.category == category }.associateBy { it.key.id }
@@ -489,8 +491,9 @@ class EditorDataService(
             }.orEmpty()
             when (val published = documents.publish(
                 changes.associate { it.key to (records[it.key.id]?.revision ?: 0L) }, changes,
-                directoryUpdate, directories?.let { mapOf(category to (previous.directoryRevisions[category] ?: 0L)) }.orEmpty(),
-                directoryBaselines = directories?.let { mapOf(category to it.toSet()) }.orEmpty()
+                directoryUpdate, if (directories != null || directoryManifests != null) mapOf(category to (previous.directoryRevisions[category] ?: 0L)) else emptyMap(),
+                directoryBaselines = directories?.let { mapOf(category to it.toSet()) }.orEmpty(),
+                directoryManifests = directoryManifests?.let { mapOf(category to it) }.orEmpty()
             )) {
                 is StoreResult.Success -> {
                     referenceChanges.forEach { (id, data) ->
@@ -662,6 +665,8 @@ class EditorDataService(
         internal fun fetchSource(id: String): StoreResult<T> = sourceStore.load(descriptor, id)
         internal fun listSourceResources(): StoreResult<List<StoreResource>> = sourceStore.list(descriptor)
         internal fun listSourceDirectories(): StoreResult<List<String>> = sourceStore.listDirectories(descriptor)
+        internal fun readSourceDirectoryManifests(directories: List<String>): StoreResult<List<HostDirectoryScope>> =
+            sourceStore.readDirectoryManifests(descriptor, directories)
 
         fun save(fileName: String, data: T): SaveResult {
             return when (val result = saveStore(fileName, data)) {

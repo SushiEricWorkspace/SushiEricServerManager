@@ -4,6 +4,7 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopEdito
 import io.github.sushiericworkspace.sushiericservermanager.feature.moneyhistory.HistorySource
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterRequest
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostDirectoryScope
 import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunBinding
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.EditorDocumentSource
 import io.github.sushiericworkspace.sushiericservermanager.communication.database.PostgresHostReference
@@ -83,6 +84,14 @@ interface EditorDataStore {
     fun <T : ManagedData<T, *>> listDirectories(
         descriptor: EditorDataDescriptor<T>
     ): StoreResult<List<String>>
+
+    /** 明示全取得で指定ディレクトリの型付きmanifestを読み取ります。非対応Storeは空一覧を返します。 */
+    fun <T : ManagedData<T, *>> readDirectoryManifests(
+        descriptor: EditorDataDescriptor<T>,
+        directories: List<String>
+    ): StoreResult<List<HostDirectoryScope>> =
+        if (descriptor.readProduct != null) shopProducts?.directoryManifests(directories) ?: StoreResult.Success(emptyList())
+        else StoreResult.Success(emptyList())
 
     /** データの葉名を維持したまま別ディレクトリへ移動し、変更後の完全IDを返します。 */
     fun <T : ManagedData<T, *>> move(
