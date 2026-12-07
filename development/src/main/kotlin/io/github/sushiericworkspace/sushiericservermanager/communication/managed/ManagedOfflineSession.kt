@@ -44,6 +44,8 @@ internal class ManagedOfflineSession(
         if (resourceState != "CLOSED") resourceState = "UNKNOWN"
     }
 
+    val isConnected: Boolean get() = connected && resourceState == "OPEN" && active()
+
     fun canExecuteNew(): Boolean = !lookupOnly && connected && access == "edit" && resourceState == "OPEN" && !unresolved && active()
     private fun active() = try { guard(); true } catch (_: Exception) { false }
 

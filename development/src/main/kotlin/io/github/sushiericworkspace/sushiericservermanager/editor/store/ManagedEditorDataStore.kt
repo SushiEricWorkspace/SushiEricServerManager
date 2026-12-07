@@ -56,6 +56,7 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
         }
     }
     override val offlineDirectory get() = session.offlineDirectory
+    override val isConnected get() = session.state == ManagedSession.State.OPEN && (session.offline?.isConnected ?: true)
     override val isAvailable get() = session.state == ManagedSession.State.OPEN && (transport?.canExecuteNew() ?: true)
     override val isWritable get() = isAvailable && compatibility.writable
 
