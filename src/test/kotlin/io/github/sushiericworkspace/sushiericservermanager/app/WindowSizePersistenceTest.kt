@@ -12,6 +12,7 @@ import javafx.stage.WindowEvent
 import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -107,28 +108,53 @@ class WindowSizePersistenceTest {
     }
 
     @Test @EnabledOnOs(OS.WINDOWS, OS.MAC)
-    fun `準備Sceneの寸法を保存せず同じStageの再選択にも通常寸法を復元する`() = withSettings {
-        val stage = open("MODE_SELECT")
+    fun `準備Sceneから例外なく復帰し通常寸法と最大化を保持して他キーを変えない`() = withSettings {
+        val uncaught = CopyOnWriteArrayList<Throwable>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught.add(error) }
         try {
-            resize(stage, 750.0, 510.0)
-            onFx {
-                ApplicationFlow.showPreparing(stage, "検証")
-                stage.width = 420.0; stage.height = 140.0
+            val other = WindowSize(680.0, 480.0, true)
+            for (maximized in listOf(false, true)) {
+                onFx { AppSettingsManager.save(AppSettings(windowSizes = mapOf("OTHER" to other))) }
+                val stage = open("MODE_SELECT")
+                try {
+                    resize(stage, 750.0, 510.0)
+                    onFx { stage.isMaximized = maximized }
+                    settle()
+                    onFx {
+                        ApplicationFlow.showPreparing(stage, "検証")
+                        stage.isMaximized = false
+                        stage.width = 420.0; stage.height = 140.0
+                    }
+                    settle()
+                    onFx {
+                        assertEquals(mapOf("OTHER" to other), AppSettingsManager.load().windowSizes)
+                        stage.scene = Utility.createScene(AppScreen.MODE_SELECT, customRoot = StackPane())
+                    }
+                    settle()
+                    onFx {
+                        assertEquals(maximized, stage.isMaximized)
+                        stage.isMaximized = false
+                    }
+                    settle()
+                    onFx {
+                        assertSize(750.0, 510.0, WindowSize(stage.width, stage.height))
+                        stage.isMaximized = maximized
+                    }
+                    settle()
+                    onFx {
+                        stage.close()
+                        val sizes = AppSettingsManager.load().windowSizes
+                        assertEquals(setOf("MODE_SELECT", "OTHER"), sizes.keys)
+                        assertSize(750.0, 510.0, sizes.getValue("MODE_SELECT"))
+                        assertEquals(maximized, sizes.getValue("MODE_SELECT").maximized)
+                        assertEquals(other, sizes.getValue("OTHER"))
+                    }
+                } finally { onFx { stage.close() } }
+                settle()
             }
-            settle()
-            onFx {
-                assertFalse(AppSettingsManager.load().windowSizes.containsKey("MODE_SELECT"))
-                stage.scene = Utility.createScene(AppScreen.MODE_SELECT, customRoot = StackPane())
-            }
-            settle()
-            onFx {
-                assertSize(750.0, 510.0, WindowSize(stage.width, stage.height))
-                ApplicationFlow.showPreparing(stage, "終了")
-                stage.width = 420.0; stage.height = 140.0
-                stage.close()
-                assertSize(750.0, 510.0, AppSettingsManager.load().windowSizes.getValue("MODE_SELECT"))
-            }
-        } finally { onFx { stage.close() } }
+            assertTrue(uncaught.isEmpty(), "JavaFXの未処理例外: ${uncaught.joinToString { it.toString() }}")
+        } finally { Thread.setDefaultUncaughtExceptionHandler(previous) }
     }
 
     @Test @EnabledOnOs(OS.WINDOWS, OS.MAC)
