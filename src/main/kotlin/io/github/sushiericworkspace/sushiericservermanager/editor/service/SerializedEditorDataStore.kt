@@ -2,6 +2,7 @@ package io.github.sushiericworkspace.sushiericservermanager.editor.service
 
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterRequest
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostDirectoryScope
 import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunBinding
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataStore
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataDescriptor
@@ -46,6 +47,12 @@ internal class SerializedEditorDataStore(
 
     override fun <T : ManagedData<T, *>> listDirectories(descriptor: EditorDataDescriptor<T>): StoreResult<List<String>> =
         synchronized(lock) { delegate.listDirectories(descriptor) }
+
+    override fun <T : ManagedData<T, *>> readDirectoryManifests(
+        descriptor: EditorDataDescriptor<T>,
+        directories: List<String>
+    ): StoreResult<List<HostDirectoryScope>> =
+        synchronized(lock) { delegate.readDirectoryManifests(descriptor, directories) }
 
     override fun <T : ManagedData<T, *>> move(descriptor: EditorDataDescriptor<T>, id: String, targetDirectory: String): StoreResult<String> =
         synchronized(lock) { delegate.move(descriptor, id, targetDirectory) }

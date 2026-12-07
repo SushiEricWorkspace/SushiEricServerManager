@@ -1,6 +1,7 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.shop
 
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.*
+import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreResult
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
@@ -179,6 +180,60 @@ class ShopSaveSessionTest {
         assertFails { session.execute(action) }
         assertEquals(1, calls)
         assertNull(session.pending())
+    }
+
+    @Test fun `DirectoryManifestsは正式codecと件数およびID制約を検証する`() {
+        val requests = mutableListOf<HostAdapterRequest>()
+        val expected = HostDirectoryScope("fixture", "a".repeat(64))
+        val transport = object : ShopTransport {
+            override fun worldUuid() = world
+            override fun execute(request: HostAdapterRequest): HostAdapterResponse {
+                requests += request
+                val roundTrip = HostAdapterCodec.decodeRequest(HostAdapterCodec.encodeRequest(request))
+                assertEquals(request, roundTrip)
+                val response = HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.SUCCESS,
+                    result = HostAdapterResult.DirectoryManifests(listOf(expected)))
+                return HostAdapterCodec.decodeResponse(HostAdapterCodec.encodeResponse(response))
+            }
+        }
+        val session = ShopSaveSession(transport, root.resolve("manifest-pending.json"))
+        assertFailsWith<IllegalArgumentException> { session.readDirectoryManifests(emptyList()) }
+        assertFailsWith<IllegalArgumentException> { session.readDirectoryManifests((1..33).map { "dir$it" }) }
+        assertFailsWith<IllegalArgumentException> { session.readDirectoryManifests(listOf("")) }
+        assertTrue(requests.isEmpty())
+
+        val response = session.readDirectoryManifests(listOf("fixture"))
+        assertEquals(HostAdapterStatus.SUCCESS, response.status)
+        assertEquals(listOf(expected), assertIs<HostAdapterResult.DirectoryManifests>(response.result).scopes)
+        assertEquals(HostAdapterAction.DirectoryManifests(listOf("fixture")), requests.single().action)
+    }
+
+    @Test fun `ShopEditorStoreは32件超のディレクトリを分割送信し途中失敗時は全体を失敗させる`() {
+        val directories = (1..35).map { "dir" + it.toString().padStart(2, '0') }
+        val sentChunks = mutableListOf<List<String>>()
+        var failSecondChunk = false
+        val transport = object : ShopTransport {
+            override fun worldUuid() = world
+            override fun execute(request: HostAdapterRequest): HostAdapterResponse {
+                val action = assertIs<HostAdapterAction.DirectoryManifests>(request.action)
+                sentChunks += action.ids
+                if (failSecondChunk && sentChunks.size == 2) {
+                    return HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.REJECTED,
+                        code = "REJECTED", rejectedBeforeEffect = true)
+                }
+                return HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.SUCCESS,
+                    result = HostAdapterResult.DirectoryManifests(action.ids.map { HostDirectoryScope(it, "a".repeat(64)) }))
+            }
+        }
+        val store = ShopEditorStore(ShopSaveSession(transport, root.resolve("chunk-pending.json")))
+        val success = assertIs<StoreResult.Success<List<HostDirectoryScope>>>(store.directoryManifests(directories)).value
+        assertEquals(listOf(32, 3), sentChunks.map { it.size })
+        assertEquals(directories, success.map { it.id })
+
+        sentChunks.clear()
+        failSecondChunk = true
+        assertIs<StoreResult.Failure>(store.directoryManifests(directories))
+        assertEquals(listOf(32, 3), sentChunks.map { it.size })
     }
 
 }

@@ -1,5 +1,6 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.shop
 
+import io.github.sushiericworkspace.sushiericdatamodel.data.core.identity.PublicId
 import io.github.sushiericworkspace.sushiericdatamodel.data.item.model.ItemInternalId
 import io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.ShopProductStock
 import io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.mutable.MutableShopProductData
@@ -52,6 +53,34 @@ class ShopEditorStore(private val session: ShopSaveSession, private val writable
 
     /** 同じI/O工程で読んだ不変snapshotを保存確認へ渡します。 */
     fun snapshot(id: String): HostProductRead? = snapshots[id]
+
+    /** 指定ディレクトリの型付きmanifestを読み取り、応答のscopeとSHA-256の相関を検証します。 */
+    fun directoryManifests(ids: List<String>): StoreResult<List<HostDirectoryScope>> {
+        val requested = ids.distinct().sorted()
+        if (requested.isEmpty()) return StoreResult.Success(emptyList())
+        requested.firstOrNull { it.length > 256 || !PublicId.isValidFull(it) }?.let { invalid ->
+            return StoreResult.Failure(StoreError(StoreErrorCode.INVALID_ID, invalid))
+        }
+        return try {
+            val collected = mutableListOf<HostDirectoryScope>()
+            for (chunk in requested.chunked(32)) {
+                val response = session.readDirectoryManifests(chunk)
+                val result = response.result as? HostAdapterResult.DirectoryManifests
+                if (response.status != HostAdapterStatus.SUCCESS || result == null) {
+                    return failure(chunk.joinToString(","), response)
+                }
+                val scopes = result.scopes
+                require(scopes.size == chunk.size && scopes.map { it.id }.toSet() == chunk.toSet() &&
+                    scopes.all { SHA256.matches(it.manifestSha256) }) {
+                    "ディレクトリmanifest応答の相関が一致しません。"
+                }
+                collected += scopes.sortedBy { it.id }
+            }
+            StoreResult.Success(collected)
+        } catch (failure: Exception) {
+            StoreResult.Failure(StoreError(StoreErrorCode.IO_ERROR, requested.joinToString(","), failure.message, failure))
+        }
+    }
 
     /** 新規登録と複製は編集値を初期在庫として明示します。既存商品には読取baselineが必須です。 */
     fun save(data: MutableShopProductData, baseline: HostProductRead?): StoreResult<Unit> {
@@ -129,6 +158,8 @@ class ShopEditorStore(private val session: ShopSaveSession, private val writable
             id, response.message ?: response.code))
 
     companion object {
+        private val SHA256 = Regex("[0-9a-f]{64}")
+
         fun mutable(product: HostProductRead): MutableShopProductData = MutableShopProductData(
             product.id, ItemInternalId(product.definition.itemInternalId), product.definition.purchasePrice,
             product.definition.salePrice, product.stock?.quantity, product.definition.increaseStockOnSale,

@@ -6,11 +6,23 @@ import io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.mutable.M
 import io.github.sushiericworkspace.sushiericservermanager.app.AppFrame
 import io.github.sushiericworkspace.sushiericservermanager.app.AppMode
 import io.github.sushiericworkspace.sushiericservermanager.app.AppScreen
+import io.github.sushiericworkspace.sushiericservermanager.editor.controller.MainController
+import io.github.sushiericworkspace.sushiericservermanager.editor.main.shop.ShopEditorLogic
 import io.github.sushiericworkspace.sushiericservermanager.editor.session.EditorSession
 import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopEditorStore
 import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopSavePlan
+import io.github.sushiericworkspace.sushiericservermanager.editor.view.EditorView
 import javafx.application.Platform
+import javafx.fxml.FXMLLoader
+import javafx.scene.Parent
+import javafx.scene.Scene
+import javafx.scene.control.Button
+import javafx.scene.control.ButtonBar
+import javafx.scene.control.DialogPane
 import javafx.scene.layout.VBox
+import javafx.stage.Stage
+import javafx.stage.Window
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
@@ -30,6 +42,214 @@ import kotlin.test.*
 
 /** 保存台帳から正式codecを使うfake Pまで接続し、通知はheadlessのFXスレッドで検証します。 */
 class ManagedOfflineReadbackTest {
+    @Test fun `明示全取得は同一Hへ型付きDirectoryManifestsとProductsを送りscopeとhashを基準へ保持する`() = withFixture { f ->
+        f.peer.calls.clear()
+        val fetched = assertIs<StoreResult.Success<EditorSyncSnapshot<MutableShopProductData>>>(
+            EditorSyncService(f.service.shops).fetchAll()).value
+        val listPaths = f.peer.calls.filter {
+            it.first == "writer-io" && it.second["request"]?.jsonObject?.get("action") == JsonPrimitive("list")
+        }.map { it.second.getValue("request").jsonObject.getValue("path").jsonPrimitive.content }
+        assertTrue(listPaths.all { it == "shop_data" || it.startsWith("shop_data/") }, "未承認rootへlistしない")
+        val hostReads = f.peer.calls.filter {
+            it.first == "writer-io" && it.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host") &&
+                it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("read")
+        }
+        val manifestCalls = hostReads.filter { call ->
+            HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.DirectoryManifests
+        }
+        assertEquals(1, manifestCalls.size, "明示全取得はDirectoryManifestsを1件送信する")
+        val manifestCall = manifestCalls.single()
+        assertEquals(f.peer.session, manifestCall.second["sessionId"]?.jsonPrimitive?.content)
+        val manifestRequest = HostAdapterCodec.decodeRequest(manifestCall.second.getValue("request").jsonObject
+            .getValue("requestJson").jsonPrimitive.content.encodeToByteArray())
+        assertEquals(HostAdapterAction.DirectoryManifests(listOf("fixture", "fixture.nested")), manifestRequest.action)
+        val encoded = Json.parseToJsonElement(HostAdapterCodec.encodeRequest(manifestRequest).decodeToString()).jsonObject
+        assertEquals(Json.parseToJsonElement("""{
+            "type":"io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterAction.DirectoryManifests",
+            "ids":["fixture","fixture.nested"]
+        }"""), encoded.getValue("action"))
+        val expectedScopes = listOf(
+            HostDirectoryScope("fixture", sha256("manifest:fixture".encodeToByteArray())),
+            HostDirectoryScope("fixture.nested", sha256("manifest:fixture.nested".encodeToByteArray()))
+        )
+        assertEquals(expectedScopes, fetched.directoryManifests)
+        val productCalls = hostReads.filter { call ->
+            HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.Products
+        }
+        assertEquals(listOf(listOf("fixture.apple"), listOf("fixture.nested.pear")), productCalls.map { call ->
+            (HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action as HostAdapterAction.Products).ids
+        })
+        assertEquals(listOf("fixture", "fixture.nested"), fetched.directories)
+        assertEquals(setOf("fixture.apple", "fixture.nested.pear"), fetched.data.keys)
+        val before = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
+        assertIs<StoreResult.Success<*>>(f.service.shops.acceptFetched(before, fetched.data, fetched.data,
+            fetched.data.keys, fetched.directories, fetched.directoryManifests))
+        val stored = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
+        assertEquals(expectedScopes, stored.directoryManifests[EditorDataDescriptors.shop.dataType.categoryDirName])
+        assertEquals(setOf("fixture", "fixture.nested"), stored.directoryBaselines[EditorDataDescriptors.shop.dataType.categoryDirName])
+    }
+
+    @Test fun `一覧取得後のDirectoryManifests失敗や拒否とUNKNOWNでは既存取得基準を上書きしない`() {
+        for (mode in listOf("denied", "rejected", "oversize")) withFixture { f ->
+            val initial = assertIs<StoreResult.Success<EditorSyncSnapshot<MutableShopProductData>>>(
+                EditorSyncService(f.service.shops).fetchAll()).value
+            val before = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
+            assertIs<StoreResult.Success<*>>(f.service.shops.acceptFetched(before, initial.data, initial.data,
+                initial.data.keys, initial.directories, initial.directoryManifests))
+            val baseline = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
+            f.peer.calls.clear()
+            when (mode) {
+                "denied" -> f.peer.manifestFailure = SupervisorFailure("PATH_DENIED", rejectedBeforeEffect = true)
+                "rejected" -> f.peer.manifestBad = "host-rejected"
+                "oversize" -> f.peer.oversizeRead = true
+            }
+            assertIs<StoreResult.Failure>(EditorSyncService(f.service.shops).fetchAll())
+            assertTrue(f.peer.calls.any {
+                it.first == "writer-io" && it.second["request"]?.jsonObject?.get("action") == JsonPrimitive("list")
+            })
+            assertEquals(baseline, assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value)
+        }
+    }
+
+    @Test fun `DirectoryManifestsの不正相関は拒否し既存取得基準を進めない`() {
+        for (mode in listOf("requestId", "session", "revision", "run", "resultType", "missingScope", "extraScope", "badHash"))
+            withFixture { f ->
+                val initial = assertIs<StoreResult.Success<EditorSyncSnapshot<MutableShopProductData>>>(
+                    EditorSyncService(f.service.shops).fetchAll()).value
+                val before = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
+                assertIs<StoreResult.Success<*>>(f.service.shops.acceptFetched(before, initial.data, initial.data,
+                    initial.data.keys, initial.directories, initial.directoryManifests))
+                val baseline = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
+                f.peer.manifestBad = mode
+                assertIs<StoreResult.Failure>(EditorSyncService(f.service.shops).fetchAll())
+                assertEquals(baseline, assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value)
+                assertEquals("UNKNOWN", requireNotNull(f.session.offline).resourceState, "$mode 違反後はH sessionをUNKNOWNへ隔離する")
+                assertFalse(f.store.isAvailable)
+                f.peer.calls.clear()
+                assertIs<StoreResult.Failure>(f.shop.load("fixture.apple"))
+                assertTrue(f.peer.calls.isEmpty(), "$mode 違反後は同一Hへ新規送信しない")
+            }
+    }
+
+    @Test fun `lookup専用とUNKNOWN状態では全取得とDirectoryManifestsから新規送信しない`() {
+        for (state in listOf("lookup", "unknown")) withFixture { f ->
+            f.pending(state)
+            f.peer.calls.clear()
+            assertIs<StoreResult.Failure>(EditorSyncService(f.service.shops).fetchAll())
+            assertIs<StoreResult.Failure>(f.store.readDirectoryManifests(EditorDataDescriptors.shop, listOf("fixture")))
+            assertIs<StoreResult.Failure>(f.shop.directoryManifests(listOf("fixture")))
+            assertTrue(f.peer.calls.isEmpty(), "$state では新規list/manifest送信は0件")
+        }
+    }
+
+    @Test fun `通常一覧表示のlistとlistDirectoriesはDirectoryManifestsを送らない`() = withFixture { f ->
+        f.peer.calls.clear()
+        assertIs<StoreResult.Success<*>>(f.service.store.list(EditorDataDescriptors.shop))
+        assertIs<StoreResult.Success<*>>(f.service.store.listDirectories(EditorDataDescriptors.shop))
+        assertIs<StoreResult.Success<*>>(f.service.shops.listSourceResources())
+        assertIs<StoreResult.Success<*>>(f.service.shops.listSourceDirectories())
+        assertTrue(f.peer.calls.none { call ->
+            call.first == "writer-io" && call.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host") &&
+                HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                    .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.DirectoryManifests
+        })
+    }
+
+    @Test fun `EditorViewの全取得は同一HへDirectoryManifestsを送り確認後に基準へ保存する`() = withFixture { f ->
+        startFx()
+        var stage: Stage? = null
+        var logic: ShopEditorLogic? = null
+        try {
+            val loaded = onFx {
+                val loader = FXMLLoader(javaClass.getResource(AppScreen.BASE.fxml!!))
+                val root = loader.load<Parent>()
+                val main = loader.getController<MainController>()
+                val s = Stage().apply { scene = Scene(root, 1000.0, 750.0); show() }
+                val editor = ShopEditorLogic(main, f.service)
+                stage = s
+                logic = editor
+                editor.setupActions(main.actionButtonContainer)
+                editor.start()
+                main to editor
+            }
+            val (main, editor) = loaded
+            awaitCondition { onFx { !main.loadingRunning } }
+            onFx {
+                EditorView::class.java.getDeclaredMethod("switchSource", EditorDataService::class.java)
+                    .apply { isAccessible = true }.invoke(editor, f.service)
+            }
+            awaitCondition { onFx { !main.loadingRunning } }
+            assertTrue(f.peer.calls.none { call ->
+                call.first == "writer-io" && call.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host") &&
+                    HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                        .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.DirectoryManifests
+            }, "初期表示ではDirectoryManifestsを送らない")
+
+            f.peer.calls.clear()
+            onFx {
+                EditorView::class.java.getDeclaredMethod("synchronizeAll").apply { isAccessible = true }.invoke(editor)
+            }
+            val syncBusyField = EditorView::class.java.getDeclaredField("syncBusy").apply { isAccessible = true }
+            awaitCondition {
+                onFx {
+                    val pane = Window.getWindows().toList().mapNotNull { it.scene?.root as? DialogPane }.firstOrNull()
+                    if (pane != null) {
+                        val type = pane.buttonTypes.firstOrNull { it.buttonData == ButtonBar.ButtonData.OK_DONE }
+                            ?: pane.buttonTypes.firstOrNull()
+                        type?.let { (pane.lookupButton(it) as? Button)?.fire() }
+                        true
+                    } else false
+                }
+            }
+            awaitCondition { onFx { !(syncBusyField.get(editor) as Boolean) } }
+
+            val hostReads = f.peer.calls.filter {
+                it.first == "writer-io" && it.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host") &&
+                    it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("read")
+            }
+            val manifestCalls = hostReads.filter { call ->
+                HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                    .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.DirectoryManifests
+            }
+            assertEquals(1, manifestCalls.size)
+            assertEquals(f.peer.session, manifestCalls.single().second["sessionId"]?.jsonPrimitive?.content)
+            val expectedScopes = listOf(
+                HostDirectoryScope("fixture", sha256("manifest:fixture".encodeToByteArray())),
+                HostDirectoryScope("fixture.nested", sha256("manifest:fixture.nested".encodeToByteArray()))
+            )
+            val stored = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
+            assertEquals(expectedScopes, stored.directoryManifests[EditorDataDescriptors.shop.dataType.categoryDirName])
+        } finally {
+            logic?.let { editor ->
+                val closed = CompletableFuture<Boolean>()
+                onFx {
+                    Window.getWindows().toList().filterIsInstance<Stage>().filter { it.owner === stage }.forEach(Stage::close)
+                    editor.onClose { closed.complete(it) }
+                }
+                closed.get(15, TimeUnit.SECONDS)
+            }
+            stage?.let { s -> onFx { s.close() } }
+        }
+    }
+
+    private fun startFx() {
+        val latch = CountDownLatch(1)
+        try { Platform.startup { latch.countDown() } } catch (_: IllegalStateException) { latch.countDown() }
+        check(latch.await(15, TimeUnit.SECONDS))
+    }
+
+    private fun awaitCondition(timeoutMillis: Long = 15_000, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return
+            Thread.sleep(50)
+        }
+        fail("条件が期限内に成立しませんでした")
+    }
+
     @Test fun `SAVED後に一覧からMove先だけが欠けても反映確認済みにせず改名pendingを保持する`() =
         missingMoveTarget(0)
 
@@ -967,6 +1187,8 @@ class ManagedOfflineReadbackTest {
         var closeGate = "CLOSED"
         var listFailurePath: String? = null
         var oversizeRead = false
+        var manifestFailure: Exception? = null
+        var manifestBad = ""
         var onEdit: ((HostAdapterRequest) -> Unit)? = null
         var failEdit = true
         var bootstrapItems: Map<String, String> = emptyMap()
@@ -1074,14 +1296,43 @@ class ManagedOfflineReadbackTest {
                                 product = product.copy(id = it.id, definition = it.definition)
                             }
                         }
+                        if (request.action is HostAdapterAction.DirectoryManifests && manifestFailure != null) {
+                            throw requireNotNull(manifestFailure)
+                        }
+                        if (request.action is HostAdapterAction.DirectoryManifests && manifestBad == "host-rejected") {
+                            return buildJsonObject {
+                                addBody(this, "hostResponse", PostgresWriterCodec.encodeResponse(PostgresWriterResponse(
+                                    status = PostgresWriterStatus.REJECTED, sessionUuid = session,
+                                    requestId = request.requestId)))
+                            }
+                        }
+                        val isManifest = request.action is HostAdapterAction.DirectoryManifests
                         buildJsonObject { addBody(this, "hostResponse", PostgresWriterCodec.encodeResponse(PostgresWriterResponse(
-                            status = if (edit) PostgresWriterStatus.SAVED else PostgresWriterStatus.READ, sessionUuid = session,
-                            requestId = request.requestId, runSha256 = run, stateRevision = revision,
-                            result = if (edit) null else HostAdapterResult.Products(listOf(
-                                (request.action as HostAdapterAction.Products).ids.single().let { id ->
-                                    if (id == movedTarget) movedTargetReads++
-                                    if (moveProducts == null) product.copy(id = id) else moveProducts!!.getValue(id)
-                                }))))) }
+                            status = if (edit) PostgresWriterStatus.SAVED else PostgresWriterStatus.READ,
+                            sessionUuid = if (isManifest && manifestBad == "session") UUID.randomUUID().toString() else session,
+                            requestId = if (isManifest && manifestBad == "requestId") UUID.randomUUID().toString() else request.requestId,
+                            runSha256 = if (isManifest && manifestBad == "run") "f".repeat(64) else run,
+                            stateRevision = if (isManifest && manifestBad == "revision") revision + 1 else revision,
+                            result = if (edit) null else when (val action = request.action) {
+                                is HostAdapterAction.Products -> HostAdapterResult.Products(listOf(
+                                    action.ids.single().let { id ->
+                                        if (id == movedTarget) movedTargetReads++
+                                        if (moveProducts == null) product.copy(id = id) else moveProducts!!.getValue(id)
+                                    }))
+                                is HostAdapterAction.DirectoryManifests -> when (manifestBad) {
+                                    "resultType" -> HostAdapterResult.Products(listOf(product))
+                                    "missingScope" -> HostAdapterResult.DirectoryManifests(
+                                        action.ids.take(1).map { id -> HostDirectoryScope(id, sha256("manifest:$id".encodeToByteArray())) })
+                                    "extraScope" -> HostAdapterResult.DirectoryManifests(
+                                        action.ids.map { id -> HostDirectoryScope(id, sha256("manifest:$id".encodeToByteArray())) } +
+                                            HostDirectoryScope("other", sha256("manifest:other".encodeToByteArray())))
+                                    "badHash" -> HostAdapterResult.DirectoryManifests(
+                                        action.ids.map { id -> HostDirectoryScope(id, "not-a-sha256") })
+                                    else -> HostAdapterResult.DirectoryManifests(
+                                        action.ids.map { id -> HostDirectoryScope(id, sha256("manifest:$id".encodeToByteArray())) })
+                                }
+                                else -> error("想定外のHost action: $action")
+                            }))) }
                     }
                 }
                 else -> error("監視・FS・汎用APIへ迂回しました: $command")

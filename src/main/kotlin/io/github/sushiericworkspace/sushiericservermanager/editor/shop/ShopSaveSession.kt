@@ -1,5 +1,6 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.shop
 
+import io.github.sushiericworkspace.sushiericdatamodel.data.core.identity.PublicId
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.*
 import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunBinding
 import kotlinx.serialization.Required
@@ -51,6 +52,15 @@ class ShopSaveSession(private val transport: ShopTransport, private val pendingF
         requireIoThread()
         val request = HostAdapterRequest(requestId = UUID.randomUUID().toString(),
             worldUuid = currentWorld(), action = HostAdapterAction.Products(ids))
+        return transport.execute(request).also { require(it.requestId == request.requestId && it.version == 1) }
+    }
+
+    fun readDirectoryManifests(ids: List<String>): HostAdapterResponse {
+        requireIoThread()
+        require(ids.size in 1..32) { "ディレクトリmanifestの指定件数は1..32件です。" }
+        ids.forEach { require(it.length <= 256 && PublicId.isValidFull(it)) { "ディレクトリIDが不正です: $it" } }
+        val request = HostAdapterRequest(requestId = UUID.randomUUID().toString(),
+            worldUuid = currentWorld(), action = HostAdapterAction.DirectoryManifests(ids))
         return transport.execute(request).also { require(it.requestId == request.requestId && it.version == 1) }
     }
 

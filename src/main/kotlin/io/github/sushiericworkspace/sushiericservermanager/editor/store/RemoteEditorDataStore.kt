@@ -11,6 +11,7 @@ import io.github.sushiericworkspace.sushiericdatamodel.path.SushiEricDataDirecto
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.identity.PublicId
 import io.github.sushiericworkspace.sushiericdatamodel.data.item.model.ItemInternalId
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostDirectoryScope
 import io.github.sushiericworkspace.sushiericservermanager.communication.SshManager
 import io.github.sushiericworkspace.sushiericservermanager.util.Utility
 import net.schmizz.sshj.sftp.FileMode
@@ -442,6 +443,19 @@ class RemoteEditorDataStore(
             logger.error("リモートディレクトリ一覧取得に失敗しました: {}", base, e)
             failure(StoreErrorCode.IO_ERROR, cause = e)
         }
+    }
+
+    override fun <T : ManagedData<T, *>> readDirectoryManifests(
+        descriptor: EditorDataDescriptor<T>,
+        directories: List<String>
+    ): StoreResult<List<HostDirectoryScope>> {
+        if (descriptor.readProduct == null) return StoreResult.Success(emptyList())
+        val profile = ssh.currentProfile
+            ?: return failure(StoreErrorCode.PROFILE_NOT_SELECTED)
+        if (!ssh.isSftpActive) return failure(StoreErrorCode.STORE_UNAVAILABLE)
+        if (profile.databaseHistory == null) return StoreResult.Success(emptyList())
+        if (configuredShopProducts == null && ssh.sshClient == null) return failure(StoreErrorCode.STORE_UNAVAILABLE)
+        return shopProducts?.directoryManifests(directories) ?: StoreResult.Success(emptyList())
     }
 
     override fun <T : ManagedData<T, *>> delete(

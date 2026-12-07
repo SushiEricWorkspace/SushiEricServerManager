@@ -2,6 +2,7 @@ package io.github.sushiericworkspace.sushiericservermanager.editor.service
 
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.identity.PublicId
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostDirectoryScope
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataDescriptor
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataStore
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.EditorDataStoreKind
@@ -18,6 +19,11 @@ internal class LocalWorkingDataStore(
     private val source: EditorDataStore
 ) : EditorDataStore by source {
     override val isAvailable: Boolean get() = true
+
+    override fun <T : ManagedData<T, *>> readDirectoryManifests(
+        descriptor: EditorDataDescriptor<T>,
+        directories: List<String>
+    ): StoreResult<List<HostDirectoryScope>> = StoreResult.Success(emptyList())
 
     private fun snapshot(): LocalDocumentSnapshot = when (val result = service.documents.read()) {
         is StoreResult.Success -> result.value

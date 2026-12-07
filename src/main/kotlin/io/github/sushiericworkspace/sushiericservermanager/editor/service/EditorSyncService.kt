@@ -1,6 +1,7 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.service
 
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostDirectoryScope
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreResult
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreResource
 
@@ -8,7 +9,8 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreRes
 data class EditorSyncSnapshot<T>(
     val resources: List<StoreResource>,
     val directories: List<String>,
-    val data: Map<String, T>
+    val data: Map<String, T>,
+    val directoryManifests: List<HostDirectoryScope> = emptyList()
 )
 
 class EditorSyncService<T : ManagedData<T, *>>(
@@ -29,6 +31,10 @@ class EditorSyncService<T : ManagedData<T, *>>(
             is StoreResult.Success -> listed.value
             is StoreResult.Failure -> return listed
         }
+        val directoryManifests = when (val manifests = dataAccess.readSourceDirectoryManifests(directories)) {
+            is StoreResult.Success -> manifests.value
+            is StoreResult.Failure -> return manifests
+        }
         onProgress(0, resources.size, null)
         val loaded = linkedMapOf<String, T>()
         resources.forEach { resource ->
@@ -40,6 +46,6 @@ class EditorSyncService<T : ManagedData<T, *>>(
                 is StoreResult.Failure -> return result
             }
         }
-        return StoreResult.Success(EditorSyncSnapshot(resources, directories, loaded))
+        return StoreResult.Success(EditorSyncSnapshot(resources, directories, loaded, directoryManifests))
     }
 }
