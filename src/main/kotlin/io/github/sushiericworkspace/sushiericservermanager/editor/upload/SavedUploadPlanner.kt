@@ -131,6 +131,12 @@ internal class SavedUploadPlanner(private val origin: EditorDataService, private
                 else -> null
             }
             val known = previous != null || (record.key == key && record.baselineKnown)
+            if (relocation != null && local != null && key.category == target.shops.dataType.categoryDirName) {
+                val saved = target.shops.decodeDocument(key.id, local)
+                val base = baseline?.let { target.shops.decodeDocument(key.id, it) }
+                if (base == null || ShopSavePlan.definition(saved) != ShopSavePlan.definition(base) || saved.stock != base.stock)
+                    fail(StoreErrorCode.VALIDATION_FAILED, "商品IDと定義・在庫の同時変更は反映できません。先に旧IDで定義・在庫を保存して反映し、その後にIDを変更してください。")
+            }
             inputs[input.key] = input
             relocation?.let { old ->
                 val oldRecord = records[record.key.copy(id = old.id)]
@@ -138,7 +144,7 @@ internal class SavedUploadPlanner(private val origin: EditorDataService, private
                 inputs[oldRecord.key] = fixed(oldRecord)
                 reserve(old)
                 val middle = intermediate(old, key)
-                if (!input.deleted && middle != old && middle != key) {
+                if (!input.deleted && key.category != target.shops.dataType.categoryDirName && middle != old && middle != key) {
                     if (read(middle).value() != null) fail(StoreErrorCode.ALREADY_EXISTS, middle.id)
                     records[record.key.copy(id = middle.id)]?.let { intermediateRecord ->
                         inputs[intermediateRecord.key] = fixed(intermediateRecord)
@@ -283,8 +289,13 @@ internal class SavedUploadPlanner(private val origin: EditorDataService, private
                 val action = when {
                     data == null -> HostAdapterAction.Edit(listOf(ShopSavePlan.delete(
                         baseline ?: fail(StoreErrorCode.CONFLICT, "削除には商品baselineが必要です。"))))
-                    old != null -> ShopSavePlan.relocate(
-                        baseline ?: fail(StoreErrorCode.CONFLICT, "改名には商品baselineが必要です。"), data, null)
+                    old != null -> {
+                        val source = baseline ?: fail(StoreErrorCode.CONFLICT, "改名には商品baselineが必要です。")
+                        val stock = source.stock
+                        if (stock == null || ShopSavePlan.definition(data) != source.definition || data.stock != stock.quantity)
+                            fail(StoreErrorCode.VALIDATION_FAILED, "商品IDだけの変更を確認できません。先に旧IDで定義・在庫を反映してください。")
+                        HostAdapterAction.Edit(listOf(ShopSavePlan.move(source, data.id, null)))
+                    }
                     baseline == null -> HostAdapterAction.Edit(listOf(ShopSavePlan.register(data, null)))
                     else -> HostAdapterAction.Edit(listOf(ShopSavePlan.save(baseline, data)))
                 }
@@ -419,7 +430,7 @@ internal class SavedUploadPlanner(private val origin: EditorDataService, private
         target.items.dataType.categoryDirName -> read(target.items, key.id)
         target.ores.dataType.categoryDirName -> read(target.ores, key.id)
         target.recipes.dataType.categoryDirName -> read(target.recipes, key.id)
-        target.shops.dataType.categoryDirName -> read(target.shops, key.id)
+        target.shops.dataType.categoryDirName -> readUploadProduct(target, key.id)
         "text" -> when (val text = target.sourceStore.readText(key.id)) {
             is StoreResult.Success -> text
             is StoreResult.Failure -> if (text.error.code == StoreErrorCode.FILE_NOT_FOUND) StoreResult.Success(null) else text
@@ -503,6 +514,17 @@ internal class SavedUploadPlanner(private val origin: EditorDataService, private
         StoreResult.Failure(StoreError(StoreErrorCode.IO_ERROR, detail = error.message, cause = error))
     }
 }
+
+/** 不在IDへのProductsはHを終了させるため、名前一覧で不在を確認する。最終衝突は固定MoveをHで照合する。 */
+internal fun readUploadProduct(target: EditorDataService, id: String): StoreResult<String?> =
+    when (val listed = target.sourceStore.list(target.shops.descriptor)) {
+        is StoreResult.Failure -> listed
+        is StoreResult.Success -> if (listed.value.none { it.id == id }) StoreResult.Success(null)
+        else when (val loaded = target.sourceStore.load(target.shops.descriptor, id)) {
+            is StoreResult.Failure -> loaded
+            is StoreResult.Success -> StoreResult.Success(target.shops.encodeDocument(loaded.value.apply { this.id = id }))
+        }
+    }
 
 /** 固定server一覧へ同batchの実採用Itemを重ねる。未取得・未選択を不在と確定しない。 */
 internal fun plannedUploadItems(

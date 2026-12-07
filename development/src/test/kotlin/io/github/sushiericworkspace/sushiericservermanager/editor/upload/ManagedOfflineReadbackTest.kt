@@ -1,6 +1,8 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.upload
 
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.*
+import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
+import io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.mutable.MutableShopProductData
 import io.github.sushiericworkspace.sushiericservermanager.app.AppFrame
 import io.github.sushiericworkspace.sushiericservermanager.app.AppMode
 import io.github.sushiericworkspace.sushiericservermanager.app.AppScreen
@@ -16,6 +18,7 @@ import java.util.concurrent.TimeUnit
 import io.github.sushiericworkspace.sushiericdatamodel.database.run.*
 import io.github.sushiericworkspace.sushiericservermanager.communication.managed.*
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.*
+import io.github.sushiericworkspace.sushiericservermanager.editor.result.dataservice.RenameResult
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.*
 import io.github.sushiericworkspace.sushiericservermanager.update.ManagerCompatibility
 import kotlinx.serialization.decodeFromString
@@ -27,6 +30,135 @@ import kotlin.test.*
 
 /** 保存台帳から正式codecを使うfake Pまで接続し、通知はheadlessのFXスレッドで検証します。 */
 class ManagedOfflineReadbackTest {
+    @Test fun `SAVED後に一覧からMove先だけが欠けても反映確認済みにせず改名pendingを保持する`() =
+        missingMoveTarget(0)
+
+    @Test fun `Move先のProducts取得後でも確定直前の一覧から欠けたら改名pendingを保持する`() =
+        missingMoveTarget(1)
+
+    private fun missingMoveTarget(readsBeforeMissing: Int) = withRename { f, service ->
+        val operation = renamePlan(service)
+        val before = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value
+        val pending = before.documents.single { it.key.id == "fixture.pear" }.savedPending
+        assertEquals(PendingStoreOperationKind.RENAME, pending?.kind)
+        f.peer.hideMovedTargetAfterReads = readsBeforeMissing
+        f.peer.calls.clear()
+        val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value
+        assertFalse(completed.complete)
+        assertTrue(completed.needsReadback)
+        assertNotEquals(SavedUploadState.CONFIRMED, completed.steps.single().state)
+        val after = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value
+        assertEquals(before.documents, after.documents)
+        assertEquals(pending, after.documents.single { it.key.id == "fixture.pear" }.savedPending)
+        assertNotNull(requireNotNull(f.peer.moveProducts)["fixture.pear"])
+        assertEquals(1, f.peer.calls.count { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") })
+        val editIndex = f.peer.calls.indexOfFirst { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") }
+        val reads = f.peer.calls.drop(editIndex + 1).filter { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("read") }
+        assertEquals(readsBeforeMissing, reads.size)
+        assertTrue(reads.all { call ->
+            assertIs<HostAdapterAction.Products>(HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action).ids == listOf("fixture.pear")
+        })
+        assertIs<StoreResult.Failure>(SavedUploadExecutor(service, service).execute(completed))
+        assertEquals(1, f.peer.calls.count { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") })
+    }
+
+    @Test fun `EditorのID変更と保存から同じHへ基準revisionのMove一件だけを送り新IDで価格在庫を読む`() = withRename { f, service ->
+        val operation = renamePlan(service)
+        val request = requireNotNull(operation.steps.single().productRequest)
+        assertEquals(HostProductChange.Move("fixture.apple", "fixture.pear", "a".repeat(64), 3, null),
+            assertIs<HostAdapterAction.Edit>(request.action).products.single())
+        assertEquals(request, HostAdapterCodec.decodeRequest(HostAdapterCodec.encodeRequest(request)))
+        val encoded = Json.parseToJsonElement(HostAdapterCodec.encodeRequest(request).decodeToString()).jsonObject
+        assertEquals(Json.parseToJsonElement("""{
+            "type":"io.github.sushiericworkspace.sushiericdatamodel.database.host.HostProductChange.Move",
+            "sourceId":"fixture.apple", "targetId":"fixture.pear",
+            "sourceHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sourceRevision":3, "targetRevision":null
+        }"""), encoded.getValue("action").jsonObject.getValue("products").jsonArray.single())
+        f.peer.calls.clear()
+        assertTrue(assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value.complete)
+        val edits = f.peer.calls.filter { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") }
+        assertEquals(1, edits.size)
+        assertEquals(f.peer.session, edits.single().second["sessionId"]?.jsonPrimitive?.content)
+        assertEquals(request, HostAdapterCodec.decodeRequest(edits.single().second.getValue("request").jsonObject.getValue("requestJson").jsonPrimitive.content.encodeToByteArray()))
+        val read = assertIs<StoreResult.Success<HostProductRead>>(f.shop.load("fixture.pear")).value
+        assertEquals(10L, read.definition.purchasePrice)
+        assertEquals(HostCurrentStock(7, 1), read.stock)
+        assertFalse(requireNotNull(f.peer.moveProducts).containsKey("fixture.apple"))
+    }
+
+    @Test fun `Moveの宛先衝突と確認後のstock revision競合で保存削除を送らない`() {
+        withRename { f, service ->
+            val operation = renamePlan(service)
+            val source = requireNotNull(f.peer.moveProducts).getValue("fixture.apple")
+            f.peer.moveProducts!!["fixture.pear"] = source.copy(id = "fixture.pear")
+            val planner = SavedUploadPlanner(service, service)
+            val collision = assertIs<StoreResult.Failure>(planner.preview(
+                listOf(SavedUploadSelection(service.shops.documentKey("fixture.pear")))))
+            assertEquals(StoreErrorCode.ALREADY_EXISTS, collision.error.code)
+            f.peer.calls.clear()
+            val failed = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value
+            assertEquals(SavedUploadState.FAILED, failed.steps.single().state)
+            assertTrue(f.peer.calls.none { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") })
+        }
+        withRename { f, service ->
+            val operation = renamePlan(service)
+            val source = requireNotNull(f.peer.moveProducts).getValue("fixture.apple")
+            f.peer.moveProducts!![source.id] = source.copy(stock = HostCurrentStock(6, 4))
+            val failed = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value
+            assertEquals(SavedUploadState.FAILED, failed.steps.single().state)
+            assertFalse(f.peer.moveProducts!!.containsKey("fixture.pear"))
+            assertEquals(HostCurrentStock(6, 4), f.peer.moveProducts!![source.id]?.stock)
+        }
+    }
+
+    @Test fun `MoveのUNKNOWNは元ID本文のlookupだけを送り新ID再送やFS改名をしない`() = withRename { f, service ->
+        val operation = renamePlan(service)
+        val original = requireNotNull(operation.steps.single().productRequest)
+        f.peer.dropMoveResponse = true
+        val unknown = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value
+        assertEquals(SavedUploadState.UNKNOWN, unknown.steps.single().state)
+        f.peer.calls.clear()
+        assertIs<StoreResult.Failure>(SavedUploadExecutor(service, service).execute(unknown))
+        val readback = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).readback(unknown)).value
+        assertTrue(readback.complete)
+        val io = f.peer.calls.filter { it.first == "writer-io" }
+        assertEquals(listOf("host-lookup"), io.map { it.second.getValue("request").jsonObject.getValue("action").jsonPrimitive.content })
+        assertEquals(original, HostAdapterCodec.decodeRequest(io.single().second.getValue("request").jsonObject.getValue("requestJson").jsonPrimitive.content.encodeToByteArray()))
+    }
+
+    private fun withRename(test: (Fixture, EditorDataService) -> Unit) = withFixture { f ->
+        val memory = InMemoryEditorDataStore()
+        val item = EditorDataDescriptors.item.createDefault("apple")
+        assertIs<StoreResult.Success<Unit>>(memory.save(EditorDataDescriptors.item, item.id, item))
+        f.peer.moveProducts = mutableMapOf("fixture.apple" to HostProductRead("fixture.apple",
+            HostDefinition(item.internalId.value, purchasePrice = 10), "a".repeat(64), HostCurrentStock(7, 3)))
+        f.peer.failEdit = false
+        val store = object : EditorDataStore by f.store {
+            override fun <T : ManagedData<T, *>> list(descriptor: EditorDataDescriptor<T>): StoreResult<List<StoreResource>> =
+                if (descriptor == EditorDataDescriptors.shop) f.store.list(descriptor) else memory.list(descriptor)
+            override fun <T : ManagedData<T, *>> load(descriptor: EditorDataDescriptor<T>, id: String): StoreResult<T> =
+                if (descriptor == EditorDataDescriptors.shop) f.store.load(descriptor, id) else memory.load(descriptor, id)
+        }
+        val service = EditorDataService(store, f.session.workspace.resolve("move-autosave"),
+            f.session.workspace.resolve("move-documents"), f.session.workspace.resolve("move-local"))
+        try { test(f, service) } finally { service.closeIo() }
+    }
+
+    private fun renamePlan(service: EditorDataService): SavedUploadOperation {
+        assertIs<StoreResult.Success<*>>(service.shops.observeStore("fixture.apple"))
+        assertEquals(RenameResult.SUCCESS,
+            service.shops.rename("fixture.apple", "pear"))
+        val data = assertIs<StoreResult.Success<MutableShopProductData>>(
+            service.store.load(EditorDataDescriptors.shop, "fixture.pear")).value
+        assertIs<StoreResult.Success<Unit>>(service.store.save(EditorDataDescriptors.shop, "fixture.pear", data))
+        val planner = SavedUploadPlanner(service, service)
+        val preview = assertIs<StoreResult.Success<SavedUploadPreview>>(planner.preview(
+            listOf(SavedUploadSelection(service.shops.documentKey("fixture.pear"))))).value
+        return assertIs<StoreResult.Success<SavedUploadOperation>>(planner.build(preview, emptyMap(), true)).value
+    }
+
     @Test fun `再生成sessionは保存元台帳と元本文からlookupだけを復元する`() = withFixture { f ->
         val operation = f.pending("closed")
         val file = f.session.workspace.resolve("host-original.json")
@@ -805,6 +937,11 @@ class ManagedOfflineReadbackTest {
         var oversizeRead = false
         var onEdit: ((HostAdapterRequest) -> Unit)? = null
         var failEdit = true
+        var moveProducts: MutableMap<String, HostProductRead>? = null
+        var dropMoveResponse = false
+        var hideMovedTargetAfterReads: Int? = null
+        private var movedTarget: String? = null
+        private var movedTargetReads = 0
         var outcome = PostgresOfflineLookupOutcome.COMPLETE
         var bad = ""
         private var resource = "OPEN"
@@ -845,7 +982,13 @@ class ManagedOfflineReadbackTest {
                     if (message["action"] == JsonPrimitive("list")) {
                         val path = message.getValue("path").jsonPrimitive.content
                         if (path == listFailurePath) throw SupervisorFailure("PATH_DENIED", rejectedBeforeEffect = true)
-                        val entries = when (path) {
+                        val entries = if (moveProducts != null) when (path) {
+                            "shop_data" -> listOf("fixture" to true)
+                            "shop_data/fixture" -> moveProducts!!.keys.filter { id ->
+                                id != movedTarget || hideMovedTargetAfterReads?.let { movedTargetReads < it } != false
+                            }.map { it.substringAfter('.') + ".yml" to false }
+                            else -> error("想定外の商品directory: $path")
+                        } else when (path) {
                             "shop_data" -> listOf("fixture" to true, "root.yml" to false, "hidden.json" to false, ".." to true)
                             "shop_data/fixture" -> listOf("apple.yml" to false, "nested" to true, "invalid.part.yml" to false,
                                 "readme.txt" to false, "../outside" to true, "." to true)
@@ -876,6 +1019,17 @@ class ManagedOfflineReadbackTest {
                         }
                         if (edit) onEdit?.invoke(request)
                         if (edit && failEdit) throw SupervisorFailure("RESULT_UNKNOWN")
+                        if (edit && moveProducts != null) {
+                            val move = assertIs<HostProductChange.Move>((request.action as HostAdapterAction.Edit).products.single())
+                            val source = moveProducts!!.getValue(move.sourceId)
+                            if (source.stock?.revision != move.sourceRevision || moveProducts!!.containsKey(move.targetId))
+                                throw SupervisorFailure("CONFLICT", rejectedBeforeEffect = true)
+                            moveProducts!!.remove(move.sourceId)
+                            moveProducts!![move.targetId] = source.copy(id = move.targetId,
+                                stock = HostCurrentStock(requireNotNull(source.stock).quantity, (move.targetRevision ?: 0) + 1))
+                            movedTarget = move.targetId
+                            if (dropMoveResponse) throw SupervisorFailure("RESULT_UNKNOWN")
+                        }
                         if (edit) {
                             run = "c".repeat(64); revision += 2
                             (request.action as HostAdapterAction.Edit).products.filterIsInstance<HostProductChange.Save>().singleOrNull()?.let {
@@ -885,7 +1039,11 @@ class ManagedOfflineReadbackTest {
                         buildJsonObject { addBody(this, "hostResponse", PostgresWriterCodec.encodeResponse(PostgresWriterResponse(
                             status = if (edit) PostgresWriterStatus.SAVED else PostgresWriterStatus.READ, sessionUuid = session,
                             requestId = request.requestId, runSha256 = run, stateRevision = revision,
-                            result = if (edit) null else HostAdapterResult.Products(listOf(product.copy(id = (request.action as HostAdapterAction.Products).ids.single())))))) }
+                            result = if (edit) null else HostAdapterResult.Products(listOf(
+                                (request.action as HostAdapterAction.Products).ids.single().let { id ->
+                                    if (id == movedTarget) movedTargetReads++
+                                    if (moveProducts == null) product.copy(id = id) else moveProducts!!.getValue(id)
+                                }))))) }
                     }
                 }
                 else -> error("監視・FS・汎用APIへ迂回しました: $command")
