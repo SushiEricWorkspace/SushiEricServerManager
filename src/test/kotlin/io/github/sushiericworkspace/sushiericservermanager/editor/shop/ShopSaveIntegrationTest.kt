@@ -316,19 +316,41 @@ class ShopSaveIntegrationTest {
         assertTrue(assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value.uploads.isEmpty())
     }
 
-    @Test fun `商品の改名と価格変更はアップロードの一要求で保存削除する`() = withUpload { service, _ ->
+    @Test fun `商品のIDだけの変更は確認済みhashとrevisionのMove一件で反映する`() = withUpload { service, _ ->
+        service.shops.observeStore(id)
+        val before = baseline()
+        assertIs<StoreResult.Success<Unit>>(service.store.rename(EditorDataDescriptors.shop, id, "pear"))
+        val next = "tab.pear"
+        val data = assertIs<StoreResult.Success<MutableShopProductData>>(
+            service.store.load(EditorDataDescriptors.shop, next)).value
+        assertIs<StoreResult.Success<Unit>>(service.store.save(EditorDataDescriptors.shop, next, data))
+        val operation = plan(service, next)
+        val request = assertNotNull(operation.steps.single().productRequest)
+        assertEquals(HostProductChange.Move(id, next, before.definitionSha256, before.stock!!.revision, null),
+            assertIs<HostAdapterAction.Edit>(request.action).products.single())
+        assertEquals(request, HostAdapterCodec.decodeRequest(HostAdapterCodec.encodeRequest(request)))
+        assertTrue(assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value.complete)
+        assertEquals(before.definition, baseline(next).definition)
+        assertEquals(before.stock, baseline(next).stock)
+        assertFalse(Files.exists(shop.resolve("tab/apple.yml")))
+    }
+
+    @Test fun `商品の改名と価格変更は理由付きで反映を止め保存内容を保持する`() = withUpload { service, _ ->
         service.shops.observeStore(id)
         assertIs<StoreResult.Success<Unit>>(service.store.rename(EditorDataDescriptors.shop, id, "pear"))
         val next = "tab.pear"
         val data = assertIs<StoreResult.Success<MutableShopProductData>>(
             service.store.load(EditorDataDescriptors.shop, next)).value.apply { purchasePrice = 300 }
         service.store.save(EditorDataDescriptors.shop, next, data)
-        val operation = plan(service, next)
-        val request = assertNotNull(operation.steps.single().productRequest)
-        assertEquals(2, assertIs<HostAdapterAction.Edit>(request.action).products.size)
-        assertTrue(assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value.complete)
-        assertFalse(Files.exists(shop.resolve("tab/apple.yml")))
-        assertEquals(300L, baseline(next).definition.purchasePrice)
+        val planner = SavedUploadPlanner(service, service)
+        val failure = assertIs<StoreResult.Failure>(planner.preview(listOf(SavedUploadSelection(service.shops.documentKey(next)))))
+        assertEquals(StoreErrorCode.VALIDATION_FAILED, failure.error.code)
+        assertContains(failure.error.detail.orEmpty(), "先に")
+        assertTrue(Files.exists(shop.resolve("tab/apple.yml")))
+        assertFalse(Files.exists(shop.resolve("tab/pear.yml")))
+        assertEquals(100L, baseline().definition.purchasePrice)
+        assertEquals(300L, assertIs<StoreResult.Success<MutableShopProductData>>(service.store.load(EditorDataDescriptors.shop, next)).value.purchasePrice)
+        assertTrue(assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value.uploads.isEmpty())
     }
 
     @Test fun `商品アップロードの応答喪失は同一要求を保持し明示照合だけで解決する`() = withUpload { service, _ ->

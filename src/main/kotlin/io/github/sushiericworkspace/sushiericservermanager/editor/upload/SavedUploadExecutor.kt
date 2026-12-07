@@ -251,7 +251,7 @@ internal class SavedUploadExecutor(
         target.items.dataType.categoryDirName -> read(target.items, key.id)
         target.ores.dataType.categoryDirName -> read(target.ores, key.id)
         target.recipes.dataType.categoryDirName -> read(target.recipes, key.id)
-        target.shops.dataType.categoryDirName -> read(target.shops, key.id)
+        target.shops.dataType.categoryDirName -> readUploadProduct(target, key.id)
         "text" -> when (val loaded = target.sourceStore.readText(key.id)) {
             is StoreResult.Success -> loaded
             is StoreResult.Failure -> if (loaded.error.code == StoreErrorCode.FILE_NOT_FOUND) StoreResult.Success(null) else loaded
