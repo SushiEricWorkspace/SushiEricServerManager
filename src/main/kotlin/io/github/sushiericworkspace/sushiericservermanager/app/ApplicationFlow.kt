@@ -217,7 +217,8 @@ object ApplicationFlow {
             customRoot = VBox(Label(message)).apply {
                 alignment = Pos.CENTER
                 styleClass.add("startup-progress")
-            }
+            },
+            windowKey = null
         )
         stage.title = appWindowTitle("起動準備中")
     }
