@@ -129,6 +129,59 @@ class NotificationViewTest {
         }
     }
 
+    @Test fun `警告バナーに商品IDと保存値および反映基準と次の操作を出し未反映と結果不明を区別する`() {
+        startFx()
+        fx {
+            val source = EditorDocumentSource.Server("fixture356", "fixture356")
+            val key = EditorDocumentKey(source, "shops", "fixture.apple")
+            val beforeYaml = "purchase-price: 22\nsale-price: 10\n"
+            val afterYaml = "purchase-price: 31\nsale-price: 15\n"
+            val unknown = SavedUploadOperation("req-unknown-356", source, emptyList(), emptyList(),
+                listOf(SavedUploadStep(key, beforeYaml, afterYaml, state = SavedUploadState.UNKNOWN)))
+            val failed = SavedUploadOperation("req-failed-356", source, emptyList(), emptyList(),
+                listOf(SavedUploadStep(key, beforeYaml, afterYaml, state = SavedUploadState.FAILED)))
+            val disconnected = SavedUploadOperation("req-disconnect-356", source, emptyList(), emptyList(),
+                listOf(SavedUploadStep(key, beforeYaml, afterYaml, state = SavedUploadState.WRITING)))
+            val scene = Utility.createScene(AppScreen.HOME, 1000.0, 700.0, VBox())
+            val frame = scene.root as AppFrame
+            val stage = Stage().apply { this.scene = scene; show() }
+            try {
+                val unknownProgress = SavedUploadProgress(stage, "server-fixture356")
+                unknownProgress.show(); unknownProgress.attach(unknown); unknownProgress.finish(listOf(unknown))
+                val unknownBanner = text(frame)
+                assertTrue(unknownBanner.contains("fixture.apple"), unknownBanner)
+                assertTrue(unknownBanner.contains("購入価格 31") && unknownBanner.contains("販売価格 15"), unknownBanner)
+                assertTrue(unknownBanner.contains("購入価格 22") && unknownBanner.contains("販売価格 10"), unknownBanner)
+                assertTrue(unknownBanner.contains("結果不明"), unknownBanner)
+                assertTrue(unknownBanner.contains("結果不明の要求を確認・照合…"), unknownBanner)
+                assertTrue(unknownBanner.contains("自動再送"), unknownBanner)
+                state.resolve(state.scope("server-fixture356", "アップロード", unknown.id), "upload:${unknown.id}")
+
+                val failedProgress = SavedUploadProgress(stage, "server-fixture356")
+                failedProgress.show(); failedProgress.attach(failed); failedProgress.finish(listOf(failed))
+                val failedBanner = text(frame)
+                assertTrue(failedBanner.contains("fixture.apple"), failedBanner)
+                assertTrue(failedBanner.contains("購入価格 31") && failedBanner.contains("購入価格 22"), failedBanner)
+                assertTrue(failedBanner.contains("未反映"), failedBanner)
+                assertTrue(failedBanner.contains("サーバーへ反映…"), failedBanner)
+                assertFalse(failedBanner.contains("結果不明の要求を確認・照合…"), failedBanner)
+                state.resolve(state.scope("server-fixture356", "アップロード", failed.id), "upload:${failed.id}")
+
+                val disconnectProgress = SavedUploadProgress(stage, "server-fixture356")
+                disconnectProgress.show(); disconnectProgress.attach(disconnected)
+                state.interruptRemote()
+                val disconnectBanner = text(frame)
+                assertTrue(disconnectBanner.contains("fixture.apple"), disconnectBanner)
+                assertTrue(disconnectBanner.contains("購入価格 31") && disconnectBanner.contains("購入価格 22"), disconnectBanner)
+                assertTrue(disconnectBanner.contains("結果不明"), disconnectBanner)
+                assertTrue(disconnectBanner.contains("結果不明の要求を確認・照合…"), disconnectBanner)
+                assertTrue(disconnectBanner.contains("自動再送"), disconnectBanner)
+                disconnectProgress.finish(emptyList())
+                state.resolve(state.scope("server-fixture356", "アップロード", disconnected.id), "upload:${disconnected.id}")
+            } finally { stage.close() }
+        }
+    }
+
     @Test fun `Window非表示で期限timerと購読を解除し再表示時に一度だけ登録する`() {
         startFx()
         fx {

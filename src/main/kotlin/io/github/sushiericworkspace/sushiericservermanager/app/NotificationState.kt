@@ -127,7 +127,9 @@ internal class NotificationState(private val clock: () -> Long = System::current
     /** 接続が失われた通信操作だけを止めます。ローカル保存の通知は消しません。 */
     @Synchronized fun interruptRemote() {
         latest.values.filter { it.channel.startsWith("upload:") }.toList().forEach {
-            interrupt(it, "通信が切断されました。未反映または結果不明の要求を読戻しで確認してください。")
+            val subject = notices[it.scope to it.key]?.text?.takeIf { text -> '｜' in text }?.substringBefore('｜')
+            val prefix = subject?.takeIf(String::isNotBlank)?.let { text -> "$text｜" }.orEmpty()
+            interrupt(it, "${prefix}結果不明（通信が切断されました）｜結果不明の要求は自動再送しません。「結果不明の要求を確認・照合…」から同じ要求を読戻しで確認してください。")
         }
     }
 

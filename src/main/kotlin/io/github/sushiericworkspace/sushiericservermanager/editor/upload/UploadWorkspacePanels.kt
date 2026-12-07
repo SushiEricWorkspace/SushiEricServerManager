@@ -37,24 +37,25 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
     private val state = Label("予約を読み込んでいます")
     private val refresh = Button("一覧を更新").apply { setOnAction { reload() } }
     private val apply = Button("予約を確認して一括実行").apply { id = "upload-plan-apply"; setOnAction { executeAll() } }
-    val localPane = VBox(4.0, Label("ローカル（オフラインと共用）"), local,
-        button("選択を宛先へ予約") {
+    val localPane = VBox(4.0, Label("このPCの独立データ"), local,
+        button("別の宛先へコピー予約") {
             server.selectionModel.selectedItem?.value?.takeIf { it.directory }?.let { destination ->
                 reserve(local.selectionModel.selectedItems.map { UploadPlanRoot(it.value.key, it.value.directory) }, destination.key)
             }
         }.apply { id = "upload-reserve-selection" }).apply {
         prefWidth = 220.0; minWidth = 100.0; VBox.setVgrow(local, Priority.ALWAYS)
     }
-    val serverPane = VBox(4.0, Label("接続先の作業コピー / 宛先"), server).apply {
+    val serverPane = VBox(4.0, Label("接続先の商品"), Label("開く・ID変更は商品行から").apply { isWrapText = true }, server).apply {
         prefWidth = 220.0; minWidth = 100.0; VBox.setVgrow(server, Priority.ALWAYS)
     }
-    val planPane = VBox(4.0).apply {
+    val planPane = TitledPane("別の宛先へコピー（送信予約）", VBox(4.0).apply {
         id = "upload-plan"; minWidth = 0.0
-        children.addAll(HBox(8.0, Label("送信予約（追加だけでは通信しません）"), refresh, apply), groups,
+        children.addAll(Label("このPCの独立データを別の宛先へコピーします。接続先の単件編集には予約は不要です。追加だけでは送信しません。").apply { isWrapText = true },
+            HBox(8.0, refresh, apply), groups,
             HBox(6.0, button("↑") { reorder(-1) }, button("↓") { reorder(1) },
                 button("宛先へ再割当て") { reassign() }, button("予約を削除") { remove() },
                 button("同じ要求を読戻し") { readback() }, state))
-    }
+    }).apply { isExpanded = false; isAnimated = false; minWidth = 0.0 }
 
     init {
         local.setCellFactory { cell(false) }; server.setCellFactory { cell(true) }
@@ -99,6 +100,17 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
     private fun cell(destination: Boolean) = object : TreeCell<Entry>() {
         override fun updateItem(item: Entry?, empty: Boolean) {
             super.updateItem(item, empty); text = if (empty) null else item?.label
+            contextMenu = if (empty || item == null || item.directory) null else ContextMenu(
+                MenuItem("開く").apply { setOnAction { EditorWindowManager.openDocument(item.key) } },
+                MenuItem("IDを変更").apply {
+                    setOnAction { EditorWindowManager.openDocument(item.key, rename = true) }
+                }
+            ).apply {
+                setOnShowing {
+                    val frozen = item.key in target.uploadingDocuments || item.key in target.unresolvedUploadDocuments
+                    items.last().isDisable = operationRunning || frozen
+                }
+            }
         }
         init {
             setOnMouseClicked { if (it.clickCount == 2) item?.takeUnless { it.directory }?.let { entry ->
@@ -136,6 +148,7 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
             .header("選択したローカル文書を保存して予約へ追加しますか？")
             .content("保存の取消・失敗時は予約へ追加しません。サーバーへの送信は後の一括実行で確認します。")
             .owner(owner()).show()) return
+        planPane.isExpanded = true
         setBusy(true)
         target.localService.submitIo {
             listOf(target.localService.items.descriptor, target.localService.ores.descriptor,
@@ -193,13 +206,18 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
         } }
     }
 
-    private fun displayPlan(value: UploadPlan) { plan = value; groups.items.setAll(value.groups); state.text = "予約 " + value.groups.size + " 件（復元による自動実行なし）" }
+    private fun displayPlan(value: UploadPlan) {
+        plan = value
+        groups.items.setAll(value.groups)
+        state.text = "予約 " + value.groups.size + " 件（復元による自動実行なし）"
+        if (value.groups.isNotEmpty()) planPane.isExpanded = true
+    }
     private fun setBusy(value: Boolean) {
         busy = value; apply.isDisable = value; refresh.isDisable = value
         if (!value && refreshPending) { refreshPending = false; Platform.runLater { reload() } }
     }
     fun refreshDocuments() { if (operationRunning) refreshPending = true else reload() }
-    private fun message(text: String) { state.text = text }
+    private fun message(text: String) { state.text = text; planPane.isExpanded = true }
     private fun failed(text: String) {
         message(text)
         if (!disposed) CustomDialog.error().header("送信予約を完了できませんでした").content(text).owner(owner()).show()

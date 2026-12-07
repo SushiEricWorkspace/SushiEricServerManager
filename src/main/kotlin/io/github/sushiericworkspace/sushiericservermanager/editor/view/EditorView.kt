@@ -1,6 +1,9 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.view
 
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.identity.PublicId
+import org.yaml.snakeyaml.Yaml
+import org.yaml.snakeyaml.LoaderOptions
+import org.yaml.snakeyaml.constructor.SafeConstructor
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
 import io.github.sushiericworkspace.sushiericdatamodel.data.ore.model.OreBaseData
 import io.github.sushiericworkspace.sushiericdatamodel.data.item.model.ItemBaseData
@@ -159,9 +162,10 @@ abstract class EditorView<T : ManagedData<T, *>>(
 
     private var switchingSource = false
     private var initialSourceResolved = false
-    private val sourceMenu = MenuButton("ローカル").apply {
-        items.add(MenuItem("ローカル").apply { setOnAction { switchSource(connectedService.localService) } })
-        if (connectedService.isRemote) items.add(MenuItem("サーバーの作業コピー").apply {
+    private val documentStatus = Label().apply { id = "editor-document-status"; isWrapText = true }
+    private val sourceMenu = MenuButton("このPCの独立データ").apply {
+        items.add(MenuItem("このPCの独立データ").apply { setOnAction { switchSource(connectedService.localService) } })
+        if (connectedService.isRemote) items.add(MenuItem("接続先から取得した作業コピー").apply {
             setOnAction { switchSource(connectedService) }
         })
         if (connectedService.isRemote) items.add(CheckMenuItem("編集用一覧を表示").apply {
@@ -375,6 +379,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
 
     private fun refreshUploadUi() {
         if (closed) return
+        updateDocumentTabs()
         refreshActionMenuState()
         main.documentFrozen = currentSelectedDataId?.let(::isUploadFrozen) == true
         main.mainContentContainer.isDisable = main.documentFrozen ||
@@ -481,8 +486,8 @@ abstract class EditorView<T : ManagedData<T, *>>(
             registeredSidebarIds.clear()
             main.mainContentContainer.children.clear()
             WorkspaceManager.current?.documentSource(main.shortcutRoot, next.cacheIdentity)
+            sourceMenu.text = if (next.isRemote) "接続先から取得した作業コピー" else "このPCの独立データ"
             setupActions(main.actionButtonContainer)
-            sourceMenu.text = if (next.isRemote) "サーバーの作業コピー" else "ローカル"
             onSourceChanged()
             if (sourceState.tabsRestored) setupSidebar(main.sidebarContainer, currentSelectedDataId)
             else start()
@@ -570,7 +575,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
                 dataService = connectedService
                 dataAccess = connectedService.documentAccess(dataAccess.descriptor)
                 dataService.activeSavesProperty.addListener(saveListener)
-                sourceMenu.text = "サーバーの作業コピー"
+                sourceMenu.text = "接続先から取得した作業コピー"
                 onSourceChanged()
                 setupActions(main.actionButtonContainer)
             }
@@ -913,7 +918,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
      * @param container アクションボタンを水平に並べるためのトップレイアウトコンテナ
      */
     open fun setupActions(container: HBox) {
-        main.idTabContainer.children.setAll(idTabs)
+        main.idTabContainer.children.setAll(idTabs, documentStatus)
         saveMenuItem = actionMenuItem(EditorShortcut.SAVE.displayName, EditorShortcut.SAVE) { onSave() }
         saveAllMenuItem = actionMenuItem(EditorShortcut.SAVE_ALL.displayName, EditorShortcut.SAVE_ALL) { onSaveAll() }
 
@@ -942,8 +947,8 @@ abstract class EditorView<T : ManagedData<T, *>>(
         fileItems += SeparatorMenuItem()
         savedUploadMenuItem = actionMenuItem(EditorShortcut.UPLOAD.displayName, EditorShortcut.UPLOAD) { onUploadSaved() }
         fileItems += savedUploadMenuItem!!
-        fileItems += MenuItem("保存済み差分をまとめてアップロード…").apply { setOnAction { onUploadSaved(all = true) } }
-        fileItems += MenuItem("アップロード結果を確認・読戻し…").apply { setOnAction { onUploadSaved(all = true, readback = true) } }
+        fileItems += MenuItem("保存済み差分をまとめてサーバーへ反映…").apply { setOnAction { onUploadSaved(all = true) } }
+        fileItems += MenuItem("結果不明の要求を確認・照合…").apply { setOnAction { onUploadSaved(all = true, readback = true) } }
 
         undoMenuItem = actionMenuItem("元に戻す", EditorShortcut.UNDO) { onUndo() }
         redoMenuItem = actionMenuItem("やり直す", EditorShortcut.REDO) { onRedo() }
@@ -1181,6 +1186,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
         sidebarValidation[targetId] = SidebarValidationStatus.CHECKING
         refreshSidebarState(targetId)
         main.showLoading("$targetId のローカル作業コピーを読み込んでいます")
+        refreshDocumentStatus()
         val task = object : Task<StoreResult<Pair<T, LocalDocumentRecord>>>() {
             override fun call(): StoreResult<Pair<T, LocalDocumentRecord>> = dataAccess.observeStore(targetId)
         }
@@ -1201,6 +1207,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
                     refreshSidebarState(targetId)
                     main.mainContentContainer.children.clear()
                     showReadFailure(targetId, result.error)
+                    refreshDocumentStatus()
                     startPendingPreload()
                 }
             }
@@ -1210,6 +1217,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
             sidebarValidation[targetId] = SidebarValidationStatus.FAILED
             refreshSidebarState(targetId)
             showReadFailure(targetId, StoreError(StoreErrorCode.IO_ERROR, cause = task.exception))
+            refreshDocumentStatus()
             startPendingPreload()
         }
         dataService.executeIo(task)
@@ -1921,7 +1929,10 @@ abstract class EditorView<T : ManagedData<T, *>>(
             }
         }
         if (id in documentState.ids) updateDocumentTabs()
-        if (id !in registeredSidebarIds) return
+        if (id !in registeredSidebarIds) {
+            refreshDocumentStatus()
+            return
+        }
         val data = editingDataMap[id]
         val pendingDeletion = isPendingStoreDeletion(id)
         val validationErrors = if (pendingDeletion) emptyList() else data?.let(::validationErrors).orEmpty()
@@ -1985,12 +1996,64 @@ abstract class EditorView<T : ManagedData<T, *>>(
             ?: ids.firstOrNull().takeIf { saved == null }
         documentState = IdTabsState(retained, selected).let { if (selected == null) it else it.open(selected) }
         updateDocumentTabs()
+        if (selected == null) refreshDocumentStatus()
         return selected
     }
 
     private fun updateDocumentTabs() {
-        idTabs.show(documentState, if (dataService.isRemote) "サーバー" else "ローカル", ::hasUnsavedChanges)
+        idTabs.show(documentState, if (dataService.isRemote) "作業コピー" else "独立データ", ::hasUnsavedChanges)
         WorkspaceManager.current?.tabs(main.shortcutRoot, documentState, dataService.cacheIdentity)
+    }
+
+    private fun refreshDocumentStatus() {
+        val id = currentSelectedDataId ?: run {
+            documentStatus.text = if (dataAccess.dataType.categoryDirName == "shops" && WorkspaceManager.current?.right != null) {
+                "商品行から編集対象を開いてください"
+            } else ""
+            return
+        }
+        val key = documentKey(id)
+        val record = localDocumentStates[key]
+        val unsaved = hasUnsavedChanges(id)
+        val loading = record == null && !unsaved && (main.loadingRunning || sidebarValidation[id] == SidebarValidationStatus.CHECKING)
+        val failed = record == null && !unsaved && sidebarValidation[id] == SidebarValidationStatus.FAILED
+        val state = when {
+            key in connectedService.uploadingDocuments -> "反映確認中"
+            key in connectedService.unresolvedUploadDocuments -> "結果不明"
+            loading -> "読込中"
+            failed -> "読込失敗"
+            unsaved -> "未保存"
+            record == null || (record.saved == null && !record.savedDeleted) -> "未保存"
+            !dataService.isRemote -> "このPCに保存済み"
+            record.unreflected == false -> "反映済み"
+            else -> "このPCに保存済み・サーバー未反映"
+        }
+        val next = when (state) {
+            "反映確認中" -> "反映と読戻しの完了を待ってください。編集・保存・再反映は停止中です。"
+            "結果不明" -> "「結果不明の要求を確認・照合…」で同じ要求を確認してください。再送はしません。"
+            "読込中" -> "ローカル作業コピーの読込完了を待ってください。"
+            "読込失敗" -> "ローカル作業コピーを読み込めませんでした。接続状態や一覧を確認して開き直してください。"
+            "未保存" -> if (dataService.isRemote) "「このPCに保存」で確定後、「サーバーへ反映…」で差分を確認してください。"
+                else "「このPCに保存」で独立データの変更を確定してください。"
+            "このPCに保存済み・サーバー未反映" -> "「サーバーへ反映…」で保存済み世代・宛先・差分を確認してください。予約は不要です。"
+            "反映済み" -> "「サーバーから取得」で最新の値を取得できます。"
+            else -> "別の宛先へのコピーには送信予約を使います。"
+        }
+        fun value(text: String?): String = if (key.category == "shops") formatShopPriceSummary(text) else if (text != null) "データあり" else "なし"
+        val saved = when {
+            loading -> "読込中"
+            failed -> "読込失敗"
+            record?.savedDeleted == true -> "削除を保存済み"
+            record?.saved == null -> "未保存"
+            else -> value(record.saved)
+        }
+        val baseline = when {
+            loading -> "読込中"
+            failed -> "読込失敗"
+            record?.baselineKnown == true -> value(record.baseline)
+            else -> "未取得"
+        }
+        documentStatus.text = "$id｜${sourceMenu.text}｜$state\nこのPC保存値: $saved / 反映基準: $baseline\n$next"
     }
 
     private fun closeDocument(id: String) {
@@ -2125,6 +2188,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
     protected open fun focusValidationError(error: SushiEricValidationError): Boolean = false
 
     internal fun refreshActionMenuState() {
+        refreshDocumentStatus()
         val selectedId = currentSelectedDataId
         val selectedErrors = selectedId
             ?.let(editingDataMap::get)
@@ -2882,6 +2946,18 @@ abstract class EditorView<T : ManagedData<T, *>>(
         }
     }
 
+    /** 商品行と編集用一覧で同じID変更を保留します。保存・サーバー反映は別操作です。 */
+    internal open fun requestRename(id: String) {
+        if (storeOperationBlocked || isUploadFrozen(id)) return
+        val directory = PublicId.directoryOf(id)
+        val newName = requestDataName("IDを変更", directory) ?: return
+        if (storeOperationBlocked || isUploadFrozen(id)) return
+        val newId = PublicId.join(directory, newName)
+        renameData(id, newId) { onDataRenamed(id, newId) }
+    }
+
+    protected open fun onDataRenamed(oldId: String, newId: String) = Unit
+
     /** 最新一覧で移動先を確認し、ID変更を保存まで保留します。戻り値は操作を受け付けたかを表します。 */
     protected fun renameData(id: String, newId: String, onRenamed: () -> Unit): Boolean {
         if (isUploadFrozen(id) || isUploadFrozen(newId) || storeOperationBlocked || syncBusy || repairBusy || saveRunning || newId == id) return false
@@ -3000,4 +3076,12 @@ abstract class EditorView<T : ManagedData<T, *>>(
 
     /** 新規データを初回保存できる初期状態へ調整します。 */
     protected open fun prepareNewData(data: T): T = data
+}
+
+/** 商品YAMLから購入価格・販売価格を安全に読み取り、壊れたYAMLでも例外を投げません。 */
+internal fun formatShopPriceSummary(text: String?): String {
+    if (text == null) return "なし"
+    val loaded = runCatching { Yaml(SafeConstructor(LoaderOptions())).load<Any?>(text) }.getOrNull()
+    val data = loaded as? Map<*, *> ?: return "価格を読めません"
+    return "購入価格 ${data["purchase-price"] ?: "なし"} / 販売価格 ${data["sale-price"] ?: "なし"}"
 }

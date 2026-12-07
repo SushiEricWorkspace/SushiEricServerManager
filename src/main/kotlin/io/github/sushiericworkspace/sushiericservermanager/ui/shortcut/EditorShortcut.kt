@@ -12,7 +12,7 @@ enum class EditorShortcut(
     val available: Boolean = true
 ) {
     SAVE(
-        displayName = "ローカル保存",
+        displayName = "このPCに保存",
         combination = KeyCodeCombination(
             KeyCode.S,
             KeyCombination.SHORTCUT_DOWN
@@ -20,7 +20,7 @@ enum class EditorShortcut(
         scopes = setOf(ShortcutScope.EDITOR, ShortcutScope.MOD_CONFIG)
     ),
     SAVE_ALL(
-        displayName = "すべてローカル保存",
+        displayName = "すべてこのPCに保存",
         combination = KeyCodeCombination(
             KeyCode.S,
             KeyCombination.SHORTCUT_DOWN,
@@ -124,7 +124,7 @@ enum class EditorShortcut(
         )
     ),
     IMPORT_LOCAL("ローカルデータを取り込む", null),
-    UPLOAD("保存済み内容をサーバーへアップロード…", null,
+    UPLOAD("サーバーへ反映…", null,
         scopes = setOf(ShortcutScope.EDITOR, ShortcutScope.MOD_CONFIG))
 }
 

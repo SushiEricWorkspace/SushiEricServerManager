@@ -230,7 +230,7 @@ class EditorLocalImportTest {
         }
         awaitFx { !f.main.loadingRunning && f.view.selected != null }
         fx {
-            mainSourceMenu(f).items.single { it.text == "サーバーの作業コピー" }.fire()
+            mainSourceMenu(f).items.single { it.text == "接続先から取得した作業コピー" }.fire()
         }
         awaitFx { !f.main.loadingRunning && !f.main.operationRunning && f.view.remoteSource }
         armed.set(true)

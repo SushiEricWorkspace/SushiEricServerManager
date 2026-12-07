@@ -355,7 +355,7 @@ class ItemEditorLogic(
                 }
             )
         }
-        val saveItem = MenuItem("保存").apply {
+        val saveItem = MenuItem("このPCに保存").apply {
             isDisable = true
             onAction = EventHandler { onSave(id) }
         }
@@ -429,19 +429,7 @@ class ItemEditorLogic(
         main.showTimedTopLabel(notification, Color.GREENYELLOW)
     }
 
-    private fun requestRename(id: String) {
-        if (storeOperationBlocked) return
-        val directory = PublicId.directoryOf(id)
-        val newName = requestDataName("名前変更", directory) ?: return
-
-        /*
-         * 永続識別子で解決するため、公開IDの変更で既存アイテムは無効化されない。
-         * このため破壊的変更としての確認は行わない。
-        */
-        if (storeOperationBlocked) return
-        val newId = PublicId.join(directory, newName)
-        renameData(id, newId) { finishRename(id, newId) }
-    }
+    override fun onDataRenamed(oldId: String, newId: String) = finishRename(oldId, newId)
 
     private fun finishRename(oldId: String, newId: String) {
         treeCache.remove(documentKey(oldId))?.let { treeCache[documentKey(newId)] = it }

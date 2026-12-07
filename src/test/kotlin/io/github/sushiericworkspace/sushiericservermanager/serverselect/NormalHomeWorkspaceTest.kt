@@ -141,7 +141,7 @@ class NormalHomeWorkspaceTest {
                 tab.children.filterIsInstance<Label>().single().text.removeSuffix(" *") to
                     tab.pseudoClassStates.any { it.pseudoClassName == "selected" }
             }
-            actual == ids.map { "ローカル / $it" to (it == selected) }
+            actual == ids.map { "独立データ / $it" to (it == selected) }
         }
     }
 
@@ -279,8 +279,8 @@ class NormalHomeWorkspaceTest {
             val visible = tabs.take(8).map { tab ->
                 val text = tab.children.filterIsInstance<Label>().singleOrNull()?.text?.removeSuffix(" *")
                 val own = when (text) {
-                    "ローカル / $alpha" -> "local:alpha"
-                    "ローカル / $beta" -> "local:beta"
+                    "独立データ / $alpha" -> "local:alpha"
+                    "独立データ / $beta" -> "local:beta"
                     else -> "other"
                 }
                 own + ":selected=" + tab.pseudoClassStates.any { it.pseudoClassName == "selected" }

@@ -154,7 +154,7 @@ internal abstract class ManagedDataEditorView<T : ManagedData<T, *>>(
                 }
             )
         }
-        val saveItem = MenuItem("保存").apply {
+        val saveItem = MenuItem("このPCに保存").apply {
             onAction = EventHandler { onSave(id) }
         }
         val validationItems = createValidationContextMenuItems(id)
@@ -190,15 +190,6 @@ internal abstract class ManagedDataEditorView<T : ManagedData<T, *>>(
         main.showTimedTopLabel("コピーしました: $id", Color.GREENYELLOW)
     }
 
-    private fun requestRename(id: String) {
-        if (storeOperationBlocked) return
-        val directory = PublicId.directoryOf(id)
-        val newName = requestDataName("名前変更", directory) ?: return
-        if (storeOperationBlocked) return
-        val newId = PublicId.join(directory, newName)
-        renameData(id, newId) { onDataRenamed(id, newId) }
-    }
-
     private fun requestDelete(id: String) {
         if (isUploadFrozen(id)) return
         if (storeOperationBlocked) return
@@ -230,7 +221,6 @@ internal abstract class ManagedDataEditorView<T : ManagedData<T, *>>(
         }
     }
 
-    protected open fun onDataRenamed(oldId: String, newId: String) = Unit
 
     protected open fun onDataDeleted(id: String) = Unit
 

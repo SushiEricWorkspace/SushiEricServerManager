@@ -73,7 +73,7 @@ class EditorWorkspaceRootTest {
                     scene.root.applyCss()
                     val file = (scene.lookup("#applicationMenu") as MenuBar).menus.first()
                     val ids = setOf("action-save", "action-save_all", "action-sync", "action-create_data", "action-upload")
-                    val items = file.items.filter { it.id in ids || it.text?.contains("結果を確認・読戻し") == true }
+                    val items = file.items.filter { it.id in ids || it.text?.contains("結果不明の要求を確認・照合") == true }
                     assertEquals(ids, items.mapNotNull { it.id }.toSet())
                     assertEquals(ids.size + 1, items.size)
                     val state = shortcutState(scene)
