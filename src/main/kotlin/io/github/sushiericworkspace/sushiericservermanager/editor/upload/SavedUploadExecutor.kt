@@ -96,6 +96,7 @@ internal class SavedUploadExecutor(
                             is StoreResult.Failure -> return confirmed
                         }
                         onProgress(current)
+                        if (current.steps[index].state != SavedUploadState.CONFIRMED) return StoreResult.Success(current)
                     } else {
                         val definitive = written is StoreResult.Failure && written.error.code in setOf(
                             StoreErrorCode.PERMISSION_DENIED, StoreErrorCode.INVALID_ID,
@@ -212,9 +213,10 @@ internal class SavedUploadExecutor(
             val reflectsSaved = finalForKey && input != null && old.saved == input.saved &&
                 old.savedDeleted == input.deleted && old.savedRaw == input.raw && old.savedPending == input.pending
             val originalConfirmed = confirmedOriginal(step)
-            val baseline = if (originalConfirmed) old.baseline else if (step.productRequest != null) when (val loaded = read(key)) {
+            val baseline = if (originalConfirmed) old.baseline else if (step.productRequest != null) when (val loaded = readProduct(step, key)) {
                 is StoreResult.Success -> loaded.value
-                is StoreResult.Failure -> return loaded
+                is StoreResult.Failure -> return update(operation, index, SavedUploadState.UNKNOWN, owner,
+                    loaded.error.detail ?: "反映後の商品を取得できません。保存済み内容と台帳を保持しています。")
             } else if (step.destination != null && key == step.key) null else step.after
             old.copy(baseline = baseline,
                 baselineKnown = !originalConfirmed,
@@ -270,7 +272,15 @@ internal class SavedUploadExecutor(
     } == true
 
     private fun productReadable(step: SavedUploadStep): Boolean =
-        listOfNotNull(step.key, step.destination).all { read(it) is StoreResult.Success }
+        listOfNotNull(step.key, step.destination).all { readProduct(step, it) is StoreResult.Success }
+
+    private fun readProduct(step: SavedUploadStep, key: EditorDocumentKey): StoreResult<String?> =
+        when (val loaded = read(key)) {
+            is StoreResult.Failure -> loaded
+            is StoreResult.Success -> if (loaded.value == null && step.after != null && key == (step.destination ?: step.key))
+                failure(StoreErrorCode.PENDING_REVIEW, "反映先の商品本文を取得できません。保存済み内容と台帳を保持しています。")
+            else loaded
+        }
 
     private fun write(step: SavedUploadStep): StoreResult<Unit> {
         step.productRequest?.let { request ->

@@ -32,6 +32,7 @@ class ShopSaveIntegrationTest {
     private lateinit var session: ShopSaveSession
     private var dropEditResponse = false
     private var afterEdit: (() -> Unit)? = null
+    private var hiddenProductId: String? = null
     private val id = "tab.apple"
 
     // SQLiteの既存D3/文書回帰fixture。製品のLocal接続には使いません。
@@ -240,7 +241,10 @@ class ShopSaveIntegrationTest {
             override val documentSource = EditorDocumentSource.Server("upload", "fixed/root")
             override val shopProducts = products
             override fun <T : ManagedData<T, *>> list(descriptor: EditorDataDescriptor<T>): StoreResult<List<StoreResource>> =
-                if (descriptor == EditorDataDescriptors.shop) files.list(descriptor) else memory.list(descriptor)
+                if (descriptor == EditorDataDescriptors.shop) when (val listed = files.list(descriptor)) {
+                    is StoreResult.Failure -> listed
+                    is StoreResult.Success -> StoreResult.Success(listed.value.filterNot { it.id == hiddenProductId })
+                } else memory.list(descriptor)
             override fun <T : ManagedData<T, *>> load(descriptor: EditorDataDescriptor<T>, id: String): StoreResult<T> {
                 val decode = descriptor.readProduct ?: return memory.load(descriptor, id)
                 val file = files.load(descriptor, id)
@@ -259,6 +263,39 @@ class ShopSaveIntegrationTest {
             planner.preview(listOf(SavedUploadSelection(service.shops.documentKey(id))))).value
         val paths = preview.candidates.associate { it.input.key to it.merge.conflicts.mapTo(mutableSetOf()) { conflict -> conflict.path } }
         return assertIs<StoreResult.Success<SavedUploadOperation>>(planner.build(preview, paths, true)).value
+    }
+
+    @Test fun `Save成功後に一覧から商品が欠けても保存済み文書を反映済みにしない`() = withUpload { service, _ ->
+        val data = assertIs<StoreResult.Success<Pair<MutableShopProductData, LocalDocumentRecord>>>(service.shops.observeStore(id)).value.first
+        data.purchasePrice = 250
+        assertIs<StoreResult.Success<Unit>>(service.store.save(EditorDataDescriptors.shop, id, data))
+        val operation = plan(service)
+        val before = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value.documents
+        afterEdit = { hiddenProductId = id }
+        val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value
+        assertEquals(SavedUploadState.UNKNOWN, completed.steps.single().state)
+        assertTrue(completed.needsReadback)
+        assertEquals(before, assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value.documents)
+        assertTrue(Files.exists(shop.resolve("tab/apple.yml")))
+    }
+
+    @Test fun `Copy成功後に一覧からコピー先が欠けても結果確認待ちと保存内容を保持する`() = withUpload { service, products ->
+        val data = assertIs<StoreResult.Success<Pair<MutableShopProductData, LocalDocumentRecord>>>(service.shops.observeStore(id)).value.first
+        val next = "tab.copy"
+        assertIs<StoreResult.Success<Unit>>(service.store.save(EditorDataDescriptors.shop, next, data.copy(id = next, stock = 3)))
+        val planned = plan(service, next)
+        val copy = products.prepareUpload(HostAdapterAction.Edit(listOf(ShopSavePlan.copy(baseline(), next, 3, null))))
+        val operation = planned.copy(steps = listOf(planned.steps.single().copy(productRequest = copy)))
+        val before = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value.documents
+        afterEdit = { hiddenProductId = next }
+        val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value
+        assertEquals(SavedUploadState.UNKNOWN, completed.steps.single().state)
+        assertTrue(completed.needsReadback)
+        assertEquals(before, assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value.documents)
+        assertNull(before.single { it.key.id == next }.reflectedSavedHash)
+        assertEquals(ShopStock(3, 1), stock(next))
+        assertTrue(Files.exists(shop.resolve("tab/apple.yml")))
+        assertTrue(Files.exists(shop.resolve("tab/copy.yml")))
     }
 
     @Test fun `商品のローカル保存はDBを変えず明示アップロードだけがD3へ反映する`() = withUpload { service, _ ->

@@ -30,6 +30,39 @@ import kotlin.test.*
 
 /** 保存台帳から正式codecを使うfake Pまで接続し、通知はheadlessのFXスレッドで検証します。 */
 class ManagedOfflineReadbackTest {
+    @Test fun `SAVED後に一覧からMove先だけが欠けても反映確認済みにせず改名pendingを保持する`() =
+        missingMoveTarget(0)
+
+    @Test fun `Move先のProducts取得後でも確定直前の一覧から欠けたら改名pendingを保持する`() =
+        missingMoveTarget(1)
+
+    private fun missingMoveTarget(readsBeforeMissing: Int) = withRename { f, service ->
+        val operation = renamePlan(service)
+        val before = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value
+        val pending = before.documents.single { it.key.id == "fixture.pear" }.savedPending
+        assertEquals(PendingStoreOperationKind.RENAME, pending?.kind)
+        f.peer.hideMovedTargetAfterReads = readsBeforeMissing
+        f.peer.calls.clear()
+        val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(SavedUploadExecutor(service, service).execute(operation)).value
+        assertFalse(completed.complete)
+        assertTrue(completed.needsReadback)
+        assertNotEquals(SavedUploadState.CONFIRMED, completed.steps.single().state)
+        val after = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value
+        assertEquals(before.documents, after.documents)
+        assertEquals(pending, after.documents.single { it.key.id == "fixture.pear" }.savedPending)
+        assertNotNull(requireNotNull(f.peer.moveProducts)["fixture.pear"])
+        assertEquals(1, f.peer.calls.count { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") })
+        val editIndex = f.peer.calls.indexOfFirst { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") }
+        val reads = f.peer.calls.drop(editIndex + 1).filter { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("read") }
+        assertEquals(readsBeforeMissing, reads.size)
+        assertTrue(reads.all { call ->
+            assertIs<HostAdapterAction.Products>(HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action).ids == listOf("fixture.pear")
+        })
+        assertIs<StoreResult.Failure>(SavedUploadExecutor(service, service).execute(completed))
+        assertEquals(1, f.peer.calls.count { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") })
+    }
+
     @Test fun `EditorのID変更と保存から同じHへ基準revisionのMove一件だけを送り新IDで価格在庫を読む`() = withRename { f, service ->
         val operation = renamePlan(service)
         val request = requireNotNull(operation.steps.single().productRequest)
@@ -906,6 +939,9 @@ class ManagedOfflineReadbackTest {
         var failEdit = true
         var moveProducts: MutableMap<String, HostProductRead>? = null
         var dropMoveResponse = false
+        var hideMovedTargetAfterReads: Int? = null
+        private var movedTarget: String? = null
+        private var movedTargetReads = 0
         var outcome = PostgresOfflineLookupOutcome.COMPLETE
         var bad = ""
         private var resource = "OPEN"
@@ -948,7 +984,9 @@ class ManagedOfflineReadbackTest {
                         if (path == listFailurePath) throw SupervisorFailure("PATH_DENIED", rejectedBeforeEffect = true)
                         val entries = if (moveProducts != null) when (path) {
                             "shop_data" -> listOf("fixture" to true)
-                            "shop_data/fixture" -> moveProducts!!.keys.map { it.substringAfter('.') + ".yml" to false }
+                            "shop_data/fixture" -> moveProducts!!.keys.filter { id ->
+                                id != movedTarget || hideMovedTargetAfterReads?.let { movedTargetReads < it } != false
+                            }.map { it.substringAfter('.') + ".yml" to false }
                             else -> error("想定外の商品directory: $path")
                         } else when (path) {
                             "shop_data" -> listOf("fixture" to true, "root.yml" to false, "hidden.json" to false, ".." to true)
@@ -989,6 +1027,7 @@ class ManagedOfflineReadbackTest {
                             moveProducts!!.remove(move.sourceId)
                             moveProducts!![move.targetId] = source.copy(id = move.targetId,
                                 stock = HostCurrentStock(requireNotNull(source.stock).quantity, (move.targetRevision ?: 0) + 1))
+                            movedTarget = move.targetId
                             if (dropMoveResponse) throw SupervisorFailure("RESULT_UNKNOWN")
                         }
                         if (edit) {
@@ -1002,6 +1041,7 @@ class ManagedOfflineReadbackTest {
                             requestId = request.requestId, runSha256 = run, stateRevision = revision,
                             result = if (edit) null else HostAdapterResult.Products(listOf(
                                 (request.action as HostAdapterAction.Products).ids.single().let { id ->
+                                    if (id == movedTarget) movedTargetReads++
                                     if (moveProducts == null) product.copy(id = id) else moveProducts!!.getValue(id)
                                 }))))) }
                     }
