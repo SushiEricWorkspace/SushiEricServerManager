@@ -129,7 +129,7 @@ internal class NotificationState(private val clock: () -> Long = System::current
         latest.values.filter { it.channel.startsWith("upload:") }.toList().forEach {
             val subject = notices[it.scope to it.key]?.text?.takeIf { text -> '｜' in text }?.substringBefore('｜')
             val prefix = subject?.takeIf(String::isNotBlank)?.let { text -> "$text｜" }.orEmpty()
-            interrupt(it, "${prefix}結果不明（通信切断）｜結果不明の要求は自動再送しません。「結果不明の要求を確認・照合…」から同じ要求を読戻しで確認してください。")
+            interrupt(it, "${prefix}結果不明（通信が切断されました）｜結果不明の要求は自動再送しません。「結果不明の要求を確認・照合…」から同じ要求を読戻しで確認してください。")
         }
     }
 

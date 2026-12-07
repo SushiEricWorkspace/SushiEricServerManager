@@ -229,7 +229,7 @@ internal class AppFrame(private val screen: AppScreen, content: Parent) : Border
         notifications.expire()
         if (EditorSession.dataService != null && EditorSession.mode == AppMode.ONLINE) {
             val scope = notifications.scope("接続", "接続状態")
-            val connected = EditorSession.dataService?.sourceStore?.isAvailable == true
+            val connected = EditorSession.dataService?.sourceStore?.isConnected == true
             notifications.condition(scope, "connection", if (!connected) "接続が切断されました。ローカル保存は引き続き利用できます。" else null)
             if (!connected) notifications.interruptRemote()
             val compatibility = EditorSession.connection?.compatibility ?: EditorSession.sshManager.compatibility
