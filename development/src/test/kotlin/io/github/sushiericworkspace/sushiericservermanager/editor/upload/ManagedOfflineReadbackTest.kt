@@ -3,6 +3,18 @@ package io.github.sushiericworkspace.sushiericservermanager.editor.upload
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.*
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
 import io.github.sushiericworkspace.sushiericdatamodel.data.shop.model.mutable.MutableShopProductData
+import io.github.sushiericworkspace.sushiericservermanager.app.AppFrame
+import io.github.sushiericworkspace.sushiericservermanager.app.AppMode
+import io.github.sushiericworkspace.sushiericservermanager.app.AppScreen
+import io.github.sushiericworkspace.sushiericservermanager.editor.session.EditorSession
+import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopEditorStore
+import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopSavePlan
+import javafx.application.Platform
+import javafx.scene.layout.VBox
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import io.github.sushiericworkspace.sushiericdatamodel.database.run.*
 import io.github.sushiericworkspace.sushiericservermanager.communication.managed.*
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.*
@@ -16,7 +28,7 @@ import java.util.UUID
 import kotlin.io.path.createTempDirectory
 import kotlin.test.*
 
-/** JavaFX・PGを起動せず、保存台帳の読戻し入口から正式codecを使うfake Pまで接続します。 */
+/** 保存台帳から正式codecを使うfake Pまで接続し、通知はheadlessのFXスレッドで検証します。 */
 class ManagedOfflineReadbackTest {
     @Test fun `EditorのID変更と保存から同じHへ基準revisionのMove一件だけを送り新IDで価格在庫を読む`() = withRename { f, service ->
         val operation = renamePlan(service)
@@ -614,6 +626,133 @@ class ManagedOfflineReadbackTest {
         assertTrue(f.session.workspace.resolve("shop-pending.json").isFile)
     }
 
+    @Test fun `同じHの価格反映を2回確認してもAppFrameが通信切断を通知しない`() = withFixture { f ->
+        f.peer.failEdit = false
+        withFrame(f) { frame ->
+            val worker = Executors.newSingleThreadExecutor()
+            try {
+                for (price in listOf(22L, 31L)) {
+                    val baseline = assertIs<StoreResult.Success<HostProductRead>>(f.shop.load("fixture.apple")).value
+                    val before = f.service.shops.encodeDocument(ShopEditorStore.mutable(baseline))
+                    val data = ShopEditorStore.mutable(baseline).apply { purchasePrice = price }
+                    val body = f.service.shops.encodeDocument(data)
+                    val record = assertIs<StoreResult.Success<LocalDocumentRecord>>(f.service.shops.updateLocalDocument(data.id) {
+                        it.copy(editing = body, original = body, saved = body, baseline = before, baselineKnown = true)
+                    }).value
+                    val request = f.request.copy(requestId = UUID.randomUUID().toString(),
+                        action = HostAdapterAction.Edit(listOf(ShopSavePlan.save(baseline, data))))
+                    val operation = SavedUploadOperation(UUID.randomUUID().toString(), f.service.documentSource as EditorDocumentSource.Server,
+                        listOf(SavedUploadDocument(record.key, record.revision, body, false, emptyMap())),
+                        listOf(SavedUploadTargetVersion(record.key, record.revision)),
+                        listOf(SavedUploadStep(record.key, before, body, productRequest = request, productBinding = f.peer.binding)))
+                    val entered = CountDownLatch(1)
+                    val release = CountDownLatch(1)
+                    f.peer.onEdit = { entered.countDown(); check(release.await(20, TimeUnit.SECONDS)) }
+                    val progress = onFx { SavedUploadProgress(null).also { it.attach(operation) } }
+                    val future = worker.submit<StoreResult<SavedUploadOperation>> {
+                        SavedUploadExecutor(f.service, f.service).execute(operation)
+                    }
+                    try {
+                        assertTrue(entered.await(10, TimeUnit.SECONDS))
+                        assertFalse(f.store.isAvailable)
+                        assertFalse(f.store.isWritable)
+                        assertTrue(f.session.workspace.resolve("host-original.json").isFile)
+                        assertTrue(f.session.workspace.resolve("shop-pending.json").isFile)
+                        assertFails { ManagedOfflineShopTransport(f.session).execute(request.copy(requestId = UUID.randomUUID().toString())) }
+                        onFx {
+                            updateFrame(frame)
+                            assertTrue(EditorSession.notifications.snapshot().none {
+                                it.scope.target == operation.id && it.text.contains("通信が切断")
+                            })
+                        }
+                    } finally { release.countDown() }
+                    val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(future.get(20, TimeUnit.SECONDS)).value
+                    assertTrue(completed.complete)
+                    assertEquals(SavedUploadState.CONFIRMED, completed.steps.single().state)
+                    val snapshot = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
+                    onFx {
+                        progress.finish(snapshot.uploads)
+                        updateFrame(frame)
+                        val notices = EditorSession.notifications.snapshot().filter { it.scope.target == operation.id }
+                        assertTrue(notices.none { it.text.contains("切断") })
+                        assertTrue(notices.any { it.text == "全件の反映を確認しました" })
+                    }
+                    assertEquals(price, assertIs<StoreResult.Success<HostProductRead>>(f.shop.load(data.id)).value.definition.purchasePrice)
+                }
+            } finally { worker.shutdown(); assertTrue(worker.awaitTermination(30, TimeUnit.SECONDS)) }
+        }
+    }
+
+    @Test fun `実切断は元要求を保全し旧成功が後発の失敗通知を消さない`() = withFixture { f ->
+        withFrame(f) { frame ->
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val worker = Executors.newSingleThreadExecutor()
+            val notifications = EditorSession.notifications
+            val scope = onFx { notifications.scope("server", "アップロード", "failed-request") }
+            val notice = onFx { notifications.start(scope, "upload:failed-request", "反映確認中") }
+            f.peer.onEdit = { entered.countDown(); check(release.await(20, TimeUnit.SECONDS)) }
+            val future = worker.submit<StoreResult<Unit>> { f.shop.upload(f.request, binding = f.peer.binding) }
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS))
+                val original = f.session.workspace.resolve("host-original.json").readBytes()
+                val pending = f.session.workspace.resolve("shop-pending.json").readBytes()
+                release.countDown()
+                assertIs<StoreResult.Failure>(future.get(20, TimeUnit.SECONDS))
+                onFx {
+                    updateFrame(frame)
+                    assertTrue(notifications.snapshot().any { it.scope.target == scope.target && it.text.contains("通信が切断") })
+                    val later = notifications.start(scope, "upload:failed-request", "同じ要求の照合")
+                    notifications.result(later, "upload:failed-request", "照合結果を確認できません")
+                    assertFalse(notifications.result(notice, "upload:failed-request", null))
+                    assertTrue(notifications.snapshot().any { it.text == "照合結果を確認できません" })
+                }
+                assertContentEquals(original, f.session.workspace.resolve("host-original.json").readBytes())
+                assertContentEquals(pending, f.session.workspace.resolve("shop-pending.json").readBytes())
+                f.assertNewOperationsDenied()
+            } finally {
+                release.countDown()
+                worker.shutdown()
+                assertTrue(worker.awaitTermination(30, TimeUnit.SECONDS))
+            }
+        }
+    }
+
+    private fun withFrame(f: Fixture, action: (AppFrame) -> Unit) {
+        val ready = CountDownLatch(1)
+        try { Platform.startup { Platform.setImplicitExit(false); ready.countDown() } }
+        catch (_: IllegalStateException) { ready.countDown() }
+        assertTrue(ready.await(10, TimeUnit.SECONDS))
+        val mode = EditorSession::class.java.getDeclaredField("mode").apply { isAccessible = true }
+        val service = EditorSession::class.java.getDeclaredField("dataService").apply { isAccessible = true }
+        val previous = onFx { mode.get(null) to service.get(null) }
+        try {
+            val frame = onFx {
+                mode.set(null, AppMode.ONLINE)
+                service.set(null, f.service)
+                EditorSession.notifications.beginSession("test-managed")
+                AppFrame(AppScreen.HOME, VBox())
+            }
+            action(frame)
+        } finally {
+            onFx {
+                EditorSession.notifications.endSession()
+                mode.set(null, previous.first)
+                service.set(null, previous.second)
+            }
+        }
+    }
+
+    private fun updateFrame(frame: AppFrame) {
+        AppFrame::class.java.getDeclaredMethod("updateStatus").apply { isAccessible = true }.invoke(frame)
+    }
+
+    private fun <T> onFx(action: () -> T): T {
+        val task = FutureTask(action)
+        Platform.runLater(task)
+        return task.get(10, TimeUnit.SECONDS)
+    }
+
     private fun withFixture(sharedSsh: Boolean = false, test: (Fixture) -> Unit) {
         val root = createTempDirectory("managed-offline-readback-")
         val fixture = Fixture(root, sharedSsh)
@@ -763,6 +902,7 @@ class ManagedOfflineReadbackTest {
         var closeGate = "CLOSED"
         var listFailurePath: String? = null
         var oversizeRead = false
+        var onEdit: ((HostAdapterRequest) -> Unit)? = null
         var failEdit = true
         var moveProducts: MutableMap<String, HostProductRead>? = null
         var dropMoveResponse = false
@@ -772,7 +912,7 @@ class ManagedOfflineReadbackTest {
         private var revision = 5L
         private var run = "a".repeat(64)
         private var access = "edit"
-        private val product = HostProductRead("fixture.apple", HostDefinition(UUID.randomUUID().toString(), purchasePrice = 10), "a".repeat(64), HostCurrentStock(7, 3))
+        private var product = HostProductRead("fixture.apple", HostDefinition(UUID.randomUUID().toString(), purchasePrice = 10), "a".repeat(64), HostCurrentStock(7, 3))
 
         override fun request(command: String, payload: JsonObject, operationId: String): JsonObject {
             calls += command to payload
@@ -839,6 +979,7 @@ class ManagedOfflineReadbackTest {
                         if (!edit && oversizeRead) return buildJsonObject {
                             put("code", "RESPONSE_TOO_LARGE"); put("completed", true); put("responseAvailable", false)
                         }
+                        if (edit) onEdit?.invoke(request)
                         if (edit && failEdit) throw SupervisorFailure("RESULT_UNKNOWN")
                         if (edit && moveProducts != null) {
                             val move = assertIs<HostProductChange.Move>((request.action as HostAdapterAction.Edit).products.single())
@@ -850,7 +991,12 @@ class ManagedOfflineReadbackTest {
                                 stock = HostCurrentStock(requireNotNull(source.stock).quantity, (move.targetRevision ?: 0) + 1))
                             if (dropMoveResponse) throw SupervisorFailure("RESULT_UNKNOWN")
                         }
-                        if (edit) { run = "c".repeat(64); revision += 2 }
+                        if (edit) {
+                            run = "c".repeat(64); revision += 2
+                            (request.action as HostAdapterAction.Edit).products.filterIsInstance<HostProductChange.Save>().singleOrNull()?.let {
+                                product = product.copy(definition = it.definition)
+                            }
+                        }
                         buildJsonObject { addBody(this, "hostResponse", PostgresWriterCodec.encodeResponse(PostgresWriterResponse(
                             status = if (edit) PostgresWriterStatus.SAVED else PostgresWriterStatus.READ, sessionUuid = session,
                             requestId = request.requestId, runSha256 = run, stateRevision = revision,

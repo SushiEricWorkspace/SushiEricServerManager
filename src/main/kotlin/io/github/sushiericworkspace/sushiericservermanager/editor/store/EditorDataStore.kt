@@ -35,6 +35,8 @@ interface EditorDataStore {
     fun canReconcileProduct(request: HostAdapterRequest,
         binding: PostgresRunBinding?): Boolean = false
     val isAvailable: Boolean
+    /** 接続生存の表示用状態です。新規I/Oの受付にはisAvailable/isWritableを使います。 */
+    val isConnected: Boolean get() = isAvailable
     /** 接続と互換性の既存書込制限です。サーバーの比較書込能力は表しません。 */
     val isWritable: Boolean get() = isAvailable
 
