@@ -11,12 +11,13 @@ class ManagedOfflineShopTransport(private val session: ManagedSession,
     override fun databaseBinding() = offline.databaseBinding
     override fun worldUuid() = offline.databaseBinding.worldUuid
     override fun execute(request: HostAdapterRequest): HostAdapterResponse {
-        check(canExecuteNew())
+        check(session.state == ManagedSession.State.OPEN && session.compatibilityWritable && offline.isAcceptingNew())
         return offline.execute(request)
     }
     override fun reconcile(request: HostAdapterRequest) = offline.reconcile(request)
     override fun close() = offline.close()
     fun canExecuteNew() = session.state == ManagedSession.State.OPEN && session.compatibilityWritable && offline.canExecuteNew()
+    fun holdUnconfirmed(request: HostAdapterRequest) = offline.holdUnconfirmed(request)
     fun canReconcileOriginal(request: HostAdapterRequest) = offline.canReconcileOriginal(request)
     fun confirmed(request: HostAdapterRequest) = offline.confirmed(request)
     /** 元IDの保持応答・資源状態を確認するだけで、編集の再送は行いません。 */

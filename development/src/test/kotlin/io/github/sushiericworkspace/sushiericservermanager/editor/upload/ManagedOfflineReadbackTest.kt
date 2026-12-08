@@ -35,7 +35,10 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.store.*
 import io.github.sushiericworkspace.sushiericservermanager.update.ManagerCompatibility
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.*
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.util.UUID
 import kotlin.io.path.createTempDirectory
 import kotlin.test.*
@@ -281,6 +284,234 @@ class ManagedOfflineReadbackTest {
         })
         assertIs<StoreResult.Failure>(SavedUploadExecutor(service, service).execute(completed))
         assertEquals(1, f.peer.calls.count { it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit") })
+    }
+
+    @Test fun `MoveのSAVED後宛先読戻し欠落でUNKNOWN後は別商品操作を送信0件で拒否し元要求から復旧する`() {
+        for (viaRestore in listOf(false, true)) withRename { f, service ->
+            val itemId = requireNotNull(f.peer.moveProducts).getValue("fixture.apple").definition.itemInternalId
+            f.peer.moveProducts!!["fixture.banana"] = HostProductRead("fixture.banana",
+                HostDefinition(itemId, purchasePrice = 15), "b".repeat(64), HostCurrentStock(4, 2))
+            val operation = renamePlan(service)
+            val originalRequest = requireNotNull(operation.steps.single().productRequest)
+            f.peer.hideMovedTargetAfterReads = 0
+            f.peer.calls.clear()
+            val unknown = assertIs<StoreResult.Success<SavedUploadOperation>>(
+                SavedUploadExecutor(service, service).execute(operation)).value
+            assertFalse(unknown.complete)
+            assertTrue(unknown.needsReadback)
+            assertEquals(SavedUploadState.UNKNOWN, unknown.steps.single().state)
+            val offline = requireNotNull(f.session.offline)
+            assertFalse(offline.canExecuteNew(), "未確定後は新規操作受付を閉鎖する")
+            assertTrue(offline.hasUnresolvedOriginal, "未確定後はhasUnresolvedOriginalがtrue")
+            assertFalse(f.store.isAvailable)
+            assertFalse(f.store.isWritable)
+            assertTrue(f.store.isConnected, "接続生存表示は維持する")
+            assertTrue(f.store.canReconcileProduct(originalRequest, f.peer.binding), "読戻し照合能力は維持する")
+            val file = f.session.workspace.resolve("host-original.json")
+            val raw = file.readBytes()
+
+            val bananaData = service.shops.createDefault("fixture.banana").apply { purchasePrice = 40 }
+            val bananaBody = service.shops.encodeDocument(bananaData)
+            val bananaRecord = assertIs<StoreResult.Success<LocalDocumentRecord>>(
+                service.shops.updateLocalDocument("fixture.banana") {
+                    it.copy(editing = bananaBody, saved = bananaBody, original = bananaBody, baseline = bananaBody, baselineKnown = true)
+                }).value
+            val otherRequest = HostAdapterRequest(requestId = UUID.randomUUID().toString(),
+                worldUuid = f.peer.binding.worldUuid, deadlineEpochMillis = 1,
+                action = HostAdapterAction.Edit(listOf(HostProductChange.Save("fixture.banana", "b".repeat(64),
+                    HostDefinition(itemId, purchasePrice = 40), HostStockEdit.Unchanged))))
+            val otherOperation = SavedUploadOperation(UUID.randomUUID().toString(),
+                service.documentSource as EditorDocumentSource.Server,
+                listOf(SavedUploadDocument(bananaRecord.key, bananaRecord.revision, bananaBody, false, emptyMap())),
+                listOf(SavedUploadTargetVersion(bananaRecord.key, bananaRecord.revision)),
+                listOf(SavedUploadStep(bananaRecord.key, bananaBody, bananaBody,
+                    productRequest = otherRequest, productBinding = f.peer.binding)))
+
+            f.peer.calls.clear()
+            assertIs<StoreResult.Failure>(SavedUploadPlanner(service, service).preview(
+                listOf(SavedUploadSelection(bananaRecord.key))))
+            assertIs<StoreResult.Failure>(SavedUploadExecutor(service, service).execute(otherOperation))
+            assertIs<StoreResult.Failure>(f.store.save(EditorDataDescriptors.shop, "fixture.banana", bananaData))
+            assertIs<StoreResult.Failure>(f.shop.upload(otherRequest, binding = f.peer.binding))
+            assertFails { ManagedOfflineShopTransport(f.session).execute(otherRequest) }
+            assertTrue(f.peer.calls.isEmpty(), "未確定状態での別商品操作は送信0件で拒否する")
+            assertContentEquals(raw, file.readBytes(), "元のhost-original.jsonは上書きされない")
+
+            if (viaRestore) {
+                service.closeIo()
+                f.service.closeIo()
+                f.peer.calls.clear()
+                val restored = restore(f.profile, file) { f.peer }
+                val restoredStore = ManagedEditorDataStore(restored, ManagerCompatibility.Unchecked)
+                val restoredService = EditorDataService(restoredStore,
+                    f.session.workspace.resolve("move-autosave"),
+                    f.session.workspace.resolve("move-documents"),
+                    f.session.workspace.resolve("move-local"))
+                try {
+                    val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(
+                        SavedUploadExecutor(restoredService, restoredService).readback(unknown)).value
+                    assertTrue(completed.complete)
+                    assertEquals(SavedUploadState.CONFIRMED, completed.steps.single().state)
+                    assertContentEquals(raw, file.readBytes())
+                } finally {
+                    restoredService.closeIo()
+                    restored.close {}
+                }
+            } else {
+                val completed = assertIs<StoreResult.Success<SavedUploadOperation>>(
+                    SavedUploadExecutor(service, service).readback(unknown)).value
+                assertTrue(completed.complete)
+                assertEquals(SavedUploadState.CONFIRMED, completed.steps.single().state)
+                assertContentEquals(raw, file.readBytes())
+            }
+        }
+    }
+
+    @Test fun `複数商品工程の1工程目と2工程目でUNKNOWNになった未確定工程の元要求を保全しreadbackで照合できる`() {
+        for (failIndex in listOf(0, 1)) withRename { f, service ->
+            val itemId = requireNotNull(f.peer.moveProducts).getValue("fixture.apple").definition.itemInternalId
+            f.peer.moveProducts!!["fixture.banana"] = HostProductRead("fixture.banana",
+                HostDefinition(itemId, purchasePrice = 15), "b".repeat(64), HostCurrentStock(4, 2))
+            val targets = listOf("fixture.apple" to 25L, "fixture.banana" to 35L)
+            val inputs = mutableListOf<SavedUploadDocument>()
+            val versions = mutableListOf<SavedUploadTargetVersion>()
+            val steps = mutableListOf<SavedUploadStep>()
+            for ((id, newPrice) in targets) {
+                val baseline = requireNotNull(f.peer.moveProducts).getValue(id)
+                val beforeBody = service.shops.encodeDocument(ShopEditorStore.mutable(baseline))
+                val updated = ShopEditorStore.mutable(baseline).apply { purchasePrice = newPrice }
+                val afterBody = service.shops.encodeDocument(updated)
+                val record = assertIs<StoreResult.Success<LocalDocumentRecord>>(
+                    service.shops.updateLocalDocument(id) {
+                        it.copy(editing = afterBody, saved = afterBody, original = afterBody,
+                            baseline = beforeBody, baselineKnown = true)
+                    }).value
+                val request = HostAdapterRequest(requestId = UUID.randomUUID().toString(),
+                    worldUuid = f.peer.binding.worldUuid, deadlineEpochMillis = 1,
+                    action = HostAdapterAction.Edit(listOf(ShopSavePlan.save(baseline, updated))))
+                inputs += SavedUploadDocument(record.key, record.revision, afterBody, false, emptyMap())
+                versions += SavedUploadTargetVersion(record.key, record.revision)
+                steps += SavedUploadStep(record.key, beforeBody, afterBody,
+                    productRequest = request, productBinding = f.peer.binding)
+            }
+            val operation = SavedUploadOperation(UUID.randomUUID().toString(),
+                service.documentSource as EditorDocumentSource.Server, inputs, versions, steps)
+            f.peer.hiddenProductId = targets[failIndex].first
+            f.peer.calls.clear()
+
+            val result = assertIs<StoreResult.Success<SavedUploadOperation>>(
+                SavedUploadExecutor(service, service).execute(operation)).value
+            assertFalse(result.complete)
+            assertTrue(result.needsReadback)
+            val expectedStates = if (failIndex == 0) listOf(SavedUploadState.UNKNOWN, SavedUploadState.READY)
+                else listOf(SavedUploadState.CONFIRMED, SavedUploadState.UNKNOWN)
+            assertEquals(expectedStates, result.steps.map { it.state })
+            assertEquals(failIndex + 1, f.peer.calls.count {
+                it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("edit")
+            })
+            val offline = requireNotNull(f.session.offline)
+            val unconfirmedRequest = requireNotNull(steps[failIndex].productRequest)
+            assertFalse(offline.canExecuteNew())
+            assertTrue(offline.hasUnresolvedOriginal)
+            assertFalse(f.store.isAvailable)
+            assertFalse(f.store.isWritable)
+            assertTrue(offline.matches(unconfirmedRequest), "未確定工程の元要求がhost-original.jsonに保全されている")
+            val raw = f.session.workspace.resolve("host-original.json").readBytes()
+
+            val readback = assertIs<StoreResult.Success<SavedUploadOperation>>(
+                SavedUploadExecutor(service, service).readback(result)).value
+            val expectedAfterReadback = if (failIndex == 0) listOf(SavedUploadState.CONFIRMED, SavedUploadState.READY)
+                else listOf(SavedUploadState.CONFIRMED, SavedUploadState.CONFIRMED)
+            assertEquals(expectedAfterReadback, readback.steps.map { it.state })
+            assertContentEquals(raw, f.session.workspace.resolve("host-original.json").readBytes())
+        }
+    }
+
+    @Test fun `SAVED後読戻し未確定のまま接続を閉じてもManagedLeaseのcanReleaseはfalseを維持する`() = withFixture(sharedSsh = true) { f ->
+        val memory = InMemoryEditorDataStore()
+        val item = EditorDataDescriptors.item.createDefault("apple")
+        assertIs<StoreResult.Success<Unit>>(memory.save(EditorDataDescriptors.item, item.id, item))
+        f.peer.moveProducts = mutableMapOf("fixture.apple" to HostProductRead("fixture.apple",
+            HostDefinition(item.internalId.value, purchasePrice = 10), "a".repeat(64), HostCurrentStock(7, 3)))
+        f.peer.failEdit = false
+        val store = object : EditorDataStore by f.store {
+            override fun <T : ManagedData<T, *>> list(descriptor: EditorDataDescriptor<T>): StoreResult<List<StoreResource>> =
+                if (descriptor == EditorDataDescriptors.shop) f.store.list(descriptor) else memory.list(descriptor)
+            override fun <T : ManagedData<T, *>> load(descriptor: EditorDataDescriptor<T>, id: String): StoreResult<T> =
+                if (descriptor == EditorDataDescriptors.shop) f.store.load(descriptor, id) else memory.load(descriptor, id)
+        }
+        val service = EditorDataService(store, f.session.workspace.resolve("lease-autosave"),
+            f.session.workspace.resolve("lease-documents"), f.session.workspace.resolve("lease-local"))
+        try {
+            val operation = renamePlan(service)
+            f.peer.hideMovedTargetAfterReads = 0
+            val unknown = assertIs<StoreResult.Success<SavedUploadOperation>>(
+                SavedUploadExecutor(service, service).execute(operation)).value
+            assertEquals(SavedUploadState.UNKNOWN, unknown.steps.single().state)
+            val offline = requireNotNull(f.session.offline)
+            assertTrue(offline.hasUnresolvedOriginal)
+            f.session.close {}
+            val lease = requireNotNull(f.lease)
+            lease.writerClosed(offline.hasUnresolvedOriginal)
+            assertFalse(lease.canRelease)
+        } finally { service.closeIo() }
+    }
+
+    @Test fun `SAVED後にconfirmの台帳公開が失敗するとWRITING残留のままセッションを閉鎖しreadbackで復旧する`() = withRename { f, service ->
+        val operation = renamePlan(service)
+        val originalRequest = requireNotNull(operation.steps.single().productRequest)
+        val lockFile = f.session.workspace.resolve("move-documents").resolve(service.documentSource.directory)
+            .resolve("publisher.lock").toPath()
+        var holdChannel: FileChannel? = null
+        var holdLock: FileLock? = null
+        try {
+            f.peer.onEdit = {
+                holdChannel = FileChannel.open(lockFile, StandardOpenOption.WRITE)
+                holdLock = holdChannel!!.lock()
+            }
+            val failed = assertIs<StoreResult.Failure>(SavedUploadExecutor(service, service).execute(operation))
+            assertEquals(StoreErrorCode.IO_ERROR, failed.error.code)
+        } finally {
+            holdLock?.close()
+            holdChannel?.close()
+        }
+        val stored = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value.uploads.single()
+        assertEquals(SavedUploadState.WRITING, stored.steps.single().state)
+        val offline = requireNotNull(f.session.offline)
+        assertFalse(offline.canExecuteNew())
+        assertTrue(offline.hasUnresolvedOriginal)
+        assertFalse(f.store.isAvailable)
+        assertFalse(f.store.isWritable)
+        assertTrue(f.store.isConnected)
+        assertTrue(f.store.canReconcileProduct(originalRequest, f.peer.binding))
+        val raw = f.session.workspace.resolve("host-original.json").readBytes()
+        val recovered = assertIs<StoreResult.Success<SavedUploadOperation>>(
+            SavedUploadExecutor(service, service).readback(stored)).value
+        assertTrue(recovered.complete)
+        assertEquals(SavedUploadState.CONFIRMED, recovered.steps.single().state)
+        assertContentEquals(raw, f.session.workspace.resolve("host-original.json").readBytes())
+    }
+
+    @Test fun `作用前CONFLICT拒否の後は同一セッションで後続の商品保存を継続できる`() = withRename { f, service ->
+        val itemId = requireNotNull(f.peer.moveProducts).getValue("fixture.apple").definition.itemInternalId
+        f.peer.moveProducts!!["fixture.banana"] = HostProductRead("fixture.banana",
+            HostDefinition(itemId, purchasePrice = 15), "b".repeat(64), HostCurrentStock(4, 2))
+        val operation = renamePlan(service)
+        val source = requireNotNull(f.peer.moveProducts).getValue("fixture.apple")
+        f.peer.moveProducts!![source.id] = source.copy(stock = HostCurrentStock(6, 4))
+        val failed = assertIs<StoreResult.Success<SavedUploadOperation>>(
+            SavedUploadExecutor(service, service).execute(operation)).value
+        assertEquals(SavedUploadState.FAILED, failed.steps.single().state)
+        val offline = requireNotNull(f.session.offline)
+        assertTrue(offline.canExecuteNew())
+        assertFalse(offline.hasUnresolvedOriginal)
+        assertTrue(f.store.isAvailable)
+        assertTrue(f.store.isWritable)
+
+        val bananaBaseline = assertIs<StoreResult.Success<HostProductRead>>(f.shop.load("fixture.banana")).value
+        val updatedBanana = ShopEditorStore.mutable(bananaBaseline).apply { purchasePrice = 42 }
+        assertIs<StoreResult.Success<Unit>>(f.shop.save(updatedBanana, bananaBaseline))
+        assertEquals(42L, assertIs<StoreResult.Success<HostProductRead>>(f.shop.load("fixture.banana")).value.definition.purchasePrice)
     }
 
     @Test fun `EditorのID変更と保存から同じHへ基準revisionのMove一件だけを送り新IDで価格在庫を読む`() = withRename { f, service ->
@@ -904,6 +1135,10 @@ class ManagedOfflineReadbackTest {
             put("request", Json.parseToJsonElement(HostAdapterCodec.encodeRequest(f.request).decodeToString()))
         }.toString())
         assertTrue(offline.hasUnresolvedOriginal)
+        assertFalse(offline.canExecuteNew())
+        assertFalse(f.store.isAvailable)
+        assertFalse(f.store.isWritable)
+        assertFails { ManagedOfflineShopTransport(f.session).execute(f.request.copy(requestId = UUID.randomUUID().toString())) }
         f.session.close {}
         val lease = requireNotNull(f.lease)
         lease.writerClosed(offline.hasUnresolvedOriginal)
@@ -1195,6 +1430,7 @@ class ManagedOfflineReadbackTest {
         var moveProducts: MutableMap<String, HostProductRead>? = null
         var dropMoveResponse = false
         var hideMovedTargetAfterReads: Int? = null
+        var hiddenProductId: String? = null
         private var movedTarget: String? = null
         private var movedTargetReads = 0
         var outcome = PostgresOfflineLookupOutcome.COMPLETE
@@ -1280,15 +1516,27 @@ class ManagedOfflineReadbackTest {
                         if (edit) onEdit?.invoke(request)
                         if (edit && failEdit) throw SupervisorFailure("RESULT_UNKNOWN")
                         if (edit && moveProducts != null) {
-                            val move = assertIs<HostProductChange.Move>((request.action as HostAdapterAction.Edit).products.single())
-                            val source = moveProducts!!.getValue(move.sourceId)
-                            if (source.stock?.revision != move.sourceRevision || moveProducts!!.containsKey(move.targetId))
-                                throw SupervisorFailure("CONFLICT", rejectedBeforeEffect = true)
-                            moveProducts!!.remove(move.sourceId)
-                            moveProducts!![move.targetId] = source.copy(id = move.targetId,
-                                stock = HostCurrentStock(requireNotNull(source.stock).quantity, (move.targetRevision ?: 0) + 1))
-                            movedTarget = move.targetId
-                            if (dropMoveResponse) throw SupervisorFailure("RESULT_UNKNOWN")
+                            when (val change = (request.action as HostAdapterAction.Edit).products.single()) {
+                                is HostProductChange.Move -> {
+                                    val source = moveProducts!!.getValue(change.sourceId)
+                                    if (source.stock?.revision != change.sourceRevision || moveProducts!!.containsKey(change.targetId))
+                                        throw SupervisorFailure("CONFLICT", rejectedBeforeEffect = true)
+                                    moveProducts!!.remove(change.sourceId)
+                                    moveProducts!![change.targetId] = source.copy(id = change.targetId,
+                                        stock = HostCurrentStock(requireNotNull(source.stock).quantity, (change.targetRevision ?: 0) + 1))
+                                    movedTarget = change.targetId
+                                    if (dropMoveResponse) throw SupervisorFailure("RESULT_UNKNOWN")
+                                }
+                                is HostProductChange.Save -> {
+                                    val source = moveProducts!!.getValue(change.id)
+                                    moveProducts!![change.id] = source.copy(definition = change.definition)
+                                    if (change.id == hiddenProductId) {
+                                        movedTarget = change.id
+                                        hideMovedTargetAfterReads = 0
+                                    }
+                                }
+                                else -> error("想定外のchange: $change")
+                            }
                         }
                         if (edit) {
                             run = "c".repeat(64); revision += 2
