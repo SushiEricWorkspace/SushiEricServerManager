@@ -46,8 +46,24 @@ internal class ManagedOfflineSession(
 
     val isConnected: Boolean get() = connected && resourceState == "OPEN" && active()
 
-    fun canExecuteNew(): Boolean = !lookupOnly && connected && access == "edit" && resourceState == "OPEN" && !unresolved && active()
+    internal fun isAcceptingNew(): Boolean = !lookupOnly && connected && access == "edit" && resourceState == "OPEN" && !unresolved && active()
+    fun canExecuteNew(): Boolean = isAcceptingNew() && !hasUnresolvedOriginal
+    internal fun canExecuteNew(request: HostAdapterRequest): Boolean = isAcceptingNew() &&
+        (!hasUnresolvedOriginal || isCurrentPendingEdit(request))
     private fun active() = try { guard(); true } catch (_: Exception) { false }
+
+    /** ShopSaveSessionが送信直前に保存した当該Edit自身のshop-pending.jsonだけを許容します。 */
+    private fun isCurrentPendingEdit(request: HostAdapterRequest): Boolean {
+        if (request.action !is HostAdapterAction.Edit || unresolved || matches(request)) return false
+        val file = workspace.resolve("shop-pending.json")
+        if (!file.isFile) return false
+        return try {
+            val saved = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
+            saved["storageContractVersion"] == JsonPrimitive(2) &&
+                saved["binding"] == Json.encodeToJsonElement(databaseBinding) &&
+                Json.decodeFromString<HostAdapterRequest>(saved.getValue("request").toString()) == request
+        } catch (_: Exception) { false }
+    }
 
     private fun identity(): JsonObject = when (val target = profile.target) {
         is ManagedTarget.Ssh -> buildJsonObject { put("owner", target.owner) }
@@ -120,7 +136,7 @@ internal class ManagedOfflineSession(
     }
 
     @Synchronized fun execute(request: HostAdapterRequest): HostAdapterResponse {
-        check(canExecuteNew()) { "停止中PGは新規操作を受け付けられません。" }
+        check(canExecuteNew(request)) { "停止中PGは新規操作を受け付けられません。" }
         require(request.worldUuid == databaseBinding.worldUuid && request.version == 1)
         val raw = HostAdapterCodec.encodeRequest(request).decodeToString(throwOnInvalidSequence = true)
         require(raw.encodeToByteArray().size <= 56 * 1024)
@@ -135,7 +151,7 @@ internal class ManagedOfflineSession(
                 put("requestBodySha256", sha256(raw.encodeToByteArray()))
                 put("requestSha256", PostgresOfflineLookupCodec.requestHash(request))
             }
-            persist(saved)
+            persist(saved, request)
             original = saved
             complete = null
             unresolved = true
@@ -178,6 +194,13 @@ internal class ManagedOfflineSession(
             PostgresOfflineLookupCodec.decodeRequest(saved.getValue("requestJson").jsonPrimitive.content.encodeToByteArray()) == request &&
             saved["requestSha256"]?.jsonPrimitive?.content == PostgresOfflineLookupCodec.requestHash(request)
     } catch (_: Exception) { false }
+
+    @Synchronized fun holdUnconfirmed(request: HostAdapterRequest) {
+        if (matches(request)) {
+            unresolved = true
+            complete = null
+        }
+    }
 
     fun canReconcileOriginal(request: HostAdapterRequest): Boolean = matches(request) && connected && active() &&
         resourceState != "CLOSING" && (resourceState != "CLOSED" || access == "lookup")
@@ -309,7 +332,8 @@ internal class ManagedOfflineSession(
         }
     }
 
-    private fun persist(value: JsonObject) {
+    private fun persist(value: JsonObject, request: HostAdapterRequest) {
+        check(!hasUnresolvedOriginal || isCurrentPendingEdit(request)) { "未解決の元要求が残っているため上書きできません。" }
         workspace.mkdirs()
         val file = Files.createTempFile(workspace.toPath(), ".host-original-", ".tmp")
         try {

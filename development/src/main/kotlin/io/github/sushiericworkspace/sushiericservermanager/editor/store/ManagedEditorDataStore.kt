@@ -40,6 +40,11 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
         if (binding != adapter.databaseBinding()) return
         try { adapter.attachLookup(request) } catch (_: Exception) { /* 元要求と台帳を保全します。 */ }
     }
+    override fun holdUnconfirmedProduct(request: HostAdapterRequest, binding: PostgresRunBinding?) {
+        val adapter = transport ?: return
+        if (binding != adapter.databaseBinding()) return
+        adapter.holdUnconfirmed(request)
+    }
     override val kind = EditorDataStoreKind.REMOTE
     override val identity = "managed-${session.identity}"
     override val documentSource: EditorDocumentSource.Server = when (val target = session.profile.target) {

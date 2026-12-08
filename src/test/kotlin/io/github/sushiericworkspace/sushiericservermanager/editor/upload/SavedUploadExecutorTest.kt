@@ -1,7 +1,16 @@
 package io.github.sushiericworkspace.sushiericservermanager.editor.upload
 
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterAction
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterRequest
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterResponse
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterResult
+import io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterStatus
+import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunBinding
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.*
+import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopEditorStore
+import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopSaveSession
+import io.github.sushiericworkspace.sushiericservermanager.editor.shop.ShopTransport
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.*
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
@@ -9,6 +18,7 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -26,6 +36,13 @@ class SavedUploadExecutorTest {
         var afterRelocate: (() -> Unit)? = null
         var leaveOldOnRename = false
         var enforceRecipeValidation = false
+        var customShopProducts: ShopEditorStore? = null
+        val heldProductRequests = mutableListOf<HostAdapterRequest>()
+        override val shopProducts get() = customShopProducts
+        override fun holdUnconfirmedProduct(
+            request: HostAdapterRequest,
+            binding: PostgresRunBinding?
+        ) { heldProductRequests += request }
         override val isWritable get() = writable
         override fun <T : ManagedData<T, *>> load(descriptor: EditorDataDescriptor<T>, id: String): StoreResult<T> =
             if (readsFail) StoreResult.Failure(StoreError(StoreErrorCode.STORE_UNAVAILABLE)) else memory.load(descriptor, id)
@@ -695,6 +712,170 @@ class SavedUploadExecutorTest {
             assertTrue((SavedUploadExecutor(service, service).readback(stored) as StoreResult.Success).value.complete)
             assertEquals(0, remote.writes)
         } finally { service.closeIo() }
+    }
+
+    @Test
+    fun unconfirmedProductOperationBlocksOtherProductPreviewAndExecution() {
+        for (priorState in listOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN)) {
+            val remote = Remote()
+            val service = EditorDataService(remote, root.resolve("product-" + priorState.name))
+            try {
+                val apple = service.shops.createDefault("fixture.apple").apply { purchasePrice = 10 }
+                val banana = service.shops.createDefault("fixture.banana").apply { purchasePrice = 20 }
+                val appleBody = service.shops.encodeDocument(apple)
+                val bananaBody = service.shops.encodeDocument(banana)
+                val appleRecord = (service.shops.updateLocalDocument("fixture.apple") {
+                    it.copy(editing = appleBody, saved = appleBody, original = appleBody, baseline = appleBody, baselineKnown = true)
+                } as StoreResult.Success).value
+                val bananaRecord = (service.shops.updateLocalDocument("fixture.banana") {
+                    it.copy(editing = bananaBody, saved = bananaBody, original = bananaBody, baseline = bananaBody, baselineKnown = true)
+                } as StoreResult.Success).value
+                val appleRequest = HostAdapterRequest(
+                    requestId = UUID.randomUUID().toString(),
+                    worldUuid = UUID.randomUUID().toString(),
+                    action = HostAdapterAction.Edit(emptyList()))
+                val prior = SavedUploadOperation("prior-" + priorState.name,
+                    service.documentSource as EditorDocumentSource.Server,
+                    listOf(SavedUploadDocument(appleRecord.key, appleRecord.revision, appleBody, false, emptyMap())),
+                    listOf(SavedUploadTargetVersion(appleRecord.key, appleRecord.revision)),
+                    listOf(SavedUploadStep(appleRecord.key, appleBody, appleBody, state = priorState, productRequest = appleRequest)))
+                assertTrue(service.documents.publish(emptyMap(), emptyList(), upload = prior) is StoreResult.Success)
+                remote.seed(EditorDataDescriptors.item, EditorDataDescriptors.item.createDefault("item"))
+                remote.readsFail = true
+
+                val previewFailure = SavedUploadPlanner(service, service).preview(
+                    listOf(SavedUploadSelection(bananaRecord.key)))
+                assertTrue(previewFailure is StoreResult.Failure)
+                assertEquals(StoreErrorCode.IO_ERROR, (previewFailure as StoreResult.Failure).error.code)
+                remote.readsFail = false
+
+                val otherRequest = appleRequest.copy(requestId = UUID.randomUUID().toString())
+                val otherOperation = SavedUploadOperation("other-" + priorState.name,
+                    service.documentSource as EditorDocumentSource.Server,
+                    listOf(SavedUploadDocument(bananaRecord.key, bananaRecord.revision, bananaBody, false, emptyMap())),
+                    listOf(SavedUploadTargetVersion(bananaRecord.key, bananaRecord.revision)),
+                    listOf(SavedUploadStep(bananaRecord.key, bananaBody, bananaBody, productRequest = otherRequest)))
+                val execFailure = SavedUploadExecutor(service, service).execute(otherOperation)
+                assertTrue(execFailure is StoreResult.Failure)
+                assertEquals(StoreErrorCode.IO_ERROR, (execFailure as StoreResult.Failure).error.code)
+                assertEquals(0, remote.writes)
+            } finally { service.closeIo() }
+        }
+    }
+
+    @Test
+    fun uploadPlanExecutionRejectsOtherProductWhenUnconfirmedProductRemains() {
+        for (priorState in listOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN)) {
+            val worldUuid = UUID.randomUUID().toString()
+            var transportCalls = 0
+            val transport = object : ShopTransport {
+                override fun worldUuid() = worldUuid
+                override fun execute(request: HostAdapterRequest): HostAdapterResponse {
+                    transportCalls++
+                    return HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.SUCCESS,
+                        result = HostAdapterResult.Edited(emptyList()))
+                }
+            }
+            val remote = Remote().apply {
+                customShopProducts = ShopEditorStore(
+                    ShopSaveSession(transport, root.resolve("plan-exec-$priorState/shop-pending.json").toPath()),
+                    writable = { true })
+            }
+            val service = EditorDataService(remote, root.resolve("plan-exec-autosave-$priorState"))
+            try {
+                val apple = service.shops.createDefault("fixture.apple").apply { purchasePrice = 10 }
+                val banana = service.shops.createDefault("fixture.banana").apply { purchasePrice = 20 }
+                val appleBody = service.shops.encodeDocument(apple)
+                val bananaBody = service.shops.encodeDocument(banana)
+                val appleRecord = (service.shops.updateLocalDocument("fixture.apple") {
+                    it.copy(editing = appleBody, saved = appleBody, original = appleBody, baseline = appleBody, baselineKnown = true)
+                } as StoreResult.Success).value
+                val localBanana = (service.localService.shops.updateLocalDocument("fixture.banana") {
+                    it.copy(editing = bananaBody, saved = bananaBody, original = bananaBody)
+                } as StoreResult.Success).value
+                val targetBanana = (service.shops.updateLocalDocument("fixture.banana") {
+                    it.copy(editing = bananaBody, saved = bananaBody, original = bananaBody, baseline = bananaBody, baselineKnown = true)
+                } as StoreResult.Success).value
+                val appleRequest = HostAdapterRequest(
+                    requestId = UUID.randomUUID().toString(), worldUuid = worldUuid,
+                    action = HostAdapterAction.Edit(emptyList()))
+                val prior = SavedUploadOperation("prior-plan-" + priorState.name,
+                    service.documentSource as EditorDocumentSource.Server,
+                    listOf(SavedUploadDocument(appleRecord.key, appleRecord.revision, appleBody, false, emptyMap())),
+                    listOf(SavedUploadTargetVersion(appleRecord.key, appleRecord.revision)),
+                    listOf(SavedUploadStep(appleRecord.key, appleBody, appleBody, state = priorState, productRequest = appleRequest)))
+                assertTrue(service.documents.publish(emptyMap(), emptyList(), upload = prior) is StoreResult.Success)
+
+                val group = UploadPlanGroup("group-1", "fixture", listOf(
+                    UploadPlanDocument(localBanana.key, "fixture.banana", localBanana.revision,
+                        savedUploadFingerprint(localBanana.key, bananaBody, false, emptyMap()))
+                ))
+                val plan = (UploadPlanService(service).save(
+                    UploadPlan(service.documentSource as EditorDocumentSource.Server, 0, listOf(group))) as StoreResult.Success).value
+                val otherRequest = appleRequest.copy(requestId = UUID.randomUUID().toString())
+                val operation = SavedUploadOperation("plan-op-" + priorState.name,
+                    service.documentSource as EditorDocumentSource.Server,
+                    listOf(SavedUploadDocument(localBanana.key, localBanana.revision, bananaBody, false, emptyMap())),
+                    listOf(SavedUploadTargetVersion(targetBanana.key, targetBanana.revision)),
+                    listOf(SavedUploadStep(targetBanana.key, bananaBody, bananaBody, productRequest = otherRequest)))
+
+                val result = UploadPlanExecution(service).execute(plan, group.id, operation, { false }, {})
+                assertTrue(result is StoreResult.Failure)
+                assertEquals(StoreErrorCode.IO_ERROR, (result as StoreResult.Failure).error.code)
+                assertEquals(0, transportCalls)
+                assertEquals(0, remote.writes)
+            } finally { service.closeIo() }
+        }
+    }
+
+    @Test
+    fun holdUnconfirmedProductRunsOnlyForNonDefinitiveProductFailures() {
+        for (definitive in listOf(false, true)) {
+            val worldUuid = UUID.randomUUID().toString()
+            val transport = object : ShopTransport {
+                override fun worldUuid() = worldUuid
+                override fun execute(request: HostAdapterRequest) =
+                    if (definitive) HostAdapterResponse(
+                        requestId = request.requestId,
+                        status = HostAdapterStatus.REJECTED,
+                        code = "CONFLICT", rejectedBeforeEffect = true)
+                    else HostAdapterResponse(
+                        requestId = request.requestId,
+                        status = HostAdapterStatus.SUCCESS,
+                        result = HostAdapterResult.Edited(emptyList()))
+            }
+            val pendingFile = root.resolve("hold-$definitive/shop-pending.json").toPath()
+            val remote = Remote().apply {
+                customShopProducts = ShopEditorStore(
+                    ShopSaveSession(transport, pendingFile),
+                    writable = { true })
+                if (!definitive) readsFail = true
+            }
+            val service = EditorDataService(remote, root.resolve("hold-autosave-$definitive"))
+            try {
+                val apple = service.shops.createDefault("fixture.apple").apply { purchasePrice = 10 }
+                val body = service.shops.encodeDocument(apple)
+                val record = (service.shops.updateLocalDocument("fixture.apple") {
+                    it.copy(editing = body, saved = body, original = body, baseline = body, baselineKnown = true)
+                } as StoreResult.Success).value
+                val request = HostAdapterRequest(
+                    requestId = UUID.randomUUID().toString(), worldUuid = worldUuid,
+                    action = HostAdapterAction.Edit(emptyList()))
+                val operation = SavedUploadOperation("hold-" + definitive,
+                    service.documentSource as EditorDocumentSource.Server,
+                    listOf(SavedUploadDocument(record.key, record.revision, body, false, emptyMap())),
+                    listOf(SavedUploadTargetVersion(record.key, record.revision)),
+                    listOf(SavedUploadStep(record.key, body, body, productRequest = request)))
+                val result = (SavedUploadExecutor(service, service).execute(operation) as StoreResult.Success).value
+                if (definitive) {
+                    assertEquals(SavedUploadState.FAILED, result.steps.single().state)
+                    assertTrue(remote.heldProductRequests.isEmpty())
+                } else {
+                    assertEquals(SavedUploadState.UNKNOWN, result.steps.single().state)
+                    assertEquals(listOf(request), remote.heldProductRequests)
+                }
+            } finally { service.closeIo() }
+        }
     }
 
 }

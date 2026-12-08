@@ -35,6 +35,9 @@ interface EditorDataStore {
     /** 通信可用性を偽装せず、managedの元商品要求だけに許す照合能力です。 */
     fun canReconcileProduct(request: HostAdapterRequest,
         binding: PostgresRunBinding?): Boolean = false
+    /** 書込後に未確定となった商品要求の元記録を保持し、新規操作を閉鎖します。既定の接続は何もしません。 */
+    fun holdUnconfirmedProduct(request: HostAdapterRequest,
+        binding: PostgresRunBinding?) = Unit
     val isAvailable: Boolean
     /** 接続生存の表示用状態です。新規I/Oの受付にはisAvailable/isWritableを使います。 */
     val isConnected: Boolean get() = isAvailable

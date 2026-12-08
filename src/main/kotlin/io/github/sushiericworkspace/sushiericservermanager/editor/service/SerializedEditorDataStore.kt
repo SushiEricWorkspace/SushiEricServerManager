@@ -23,6 +23,10 @@ internal class SerializedEditorDataStore(
         request: HostAdapterRequest,
         binding: PostgresRunBinding?
     ) = synchronized(lock) { delegate.canReconcileProduct(request, binding) }
+    override fun holdUnconfirmedProduct(
+        request: HostAdapterRequest,
+        binding: PostgresRunBinding?
+    ) = synchronized(lock) { delegate.holdUnconfirmedProduct(request, binding) }
     override fun closeDatabase() = synchronized(lock) { delegate.closeDatabase() }
     override fun <T : ManagedData<T, *>> list(descriptor: EditorDataDescriptor<T>): StoreResult<List<StoreResource>> =
         synchronized(lock) { delegate.list(descriptor) }

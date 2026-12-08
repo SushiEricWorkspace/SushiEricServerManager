@@ -89,20 +89,31 @@ internal class SavedUploadExecutor(
                         is StoreResult.Success -> marked.value
                         is StoreResult.Failure -> return marked
                     }
-                    val written = write(step)
-                    if (if (step.productRequest != null) written is StoreResult.Success && productReadable(step) else matchesAfter(step)) {
-                        current = when (val confirmed = confirm(current, index, owner)) {
-                            is StoreResult.Success -> confirmed.value
-                            is StoreResult.Failure -> return confirmed
+                    var stepConfirmed = false
+                    var definitiveFailure = false
+                    try {
+                        val written = write(step)
+                        if (if (step.productRequest != null) written is StoreResult.Success && productReadable(step) else matchesAfter(step)) {
+                            current = when (val confirmed = confirm(current, index, owner)) {
+                                is StoreResult.Success -> confirmed.value
+                                is StoreResult.Failure -> return confirmed
+                            }
+                            stepConfirmed = current.steps[index].state == SavedUploadState.CONFIRMED
+                            onProgress(current)
+                            if (!stepConfirmed) return StoreResult.Success(current)
+                        } else {
+                            definitiveFailure = written is StoreResult.Failure && written.error.code in setOf(
+                                StoreErrorCode.PERMISSION_DENIED, StoreErrorCode.INVALID_ID,
+                                StoreErrorCode.VALIDATION_FAILED, StoreErrorCode.UNSUPPORTED_FORMAT, StoreErrorCode.CONFLICT)
+                            return update(current, index, if (definitiveFailure) SavedUploadState.FAILED else SavedUploadState.UNKNOWN, owner,
+                                "反映を確認できません。保存済み内容と台帳を保持しています。")
                         }
-                        onProgress(current)
-                        if (current.steps[index].state != SavedUploadState.CONFIRMED) return StoreResult.Success(current)
-                    } else {
-                        val definitive = written is StoreResult.Failure && written.error.code in setOf(
-                            StoreErrorCode.PERMISSION_DENIED, StoreErrorCode.INVALID_ID,
-                            StoreErrorCode.VALIDATION_FAILED, StoreErrorCode.UNSUPPORTED_FORMAT, StoreErrorCode.CONFLICT)
-                        return update(current, index, if (definitive) SavedUploadState.FAILED else SavedUploadState.UNKNOWN, owner,
-                            "反映を確認できません。保存済み内容と台帳を保持しています。")
+                    } finally {
+                        if (!stepConfirmed && !definitiveFailure) {
+                            step.productRequest?.let { request ->
+                                target.sourceStore.holdUnconfirmedProduct(request, step.productBinding)
+                            }
+                        }
                     }
                 }
                 return StoreResult.Success(current)
@@ -174,15 +185,20 @@ internal class SavedUploadExecutor(
             is StoreResult.Failure -> return loaded
         }
         val existing = snapshot.uploads.firstOrNull { it.id == operation.id }
-        if (existing != null) {
-            if (existing != operation) return failure(StoreErrorCode.IO_ERROR, "操作台帳が更新されています。")
-            return StoreResult.Success(existing)
+        if (existing != null && existing != operation) return failure(StoreErrorCode.IO_ERROR, "操作台帳が更新されています。")
+        val activeSteps = operation.steps.filter { it.state != SavedUploadState.CONFIRMED }
+        if (activeSteps.isNotEmpty()) {
+            val keys = activeSteps.flatMapTo(mutableSetOf()) { listOfNotNull(it.key, it.destination) }
+            if (snapshot.uploads.any { prior ->
+                prior.id != operation.id && prior.needsReadback && prior.steps.any { it.key in keys || it.destination in keys }
+            }) return failure(StoreErrorCode.IO_ERROR, "同じ対象の結果不明操作を先に読戻しで確認してください。")
+            if (activeSteps.any { it.productRequest != null } && snapshot.uploads.any { prior ->
+                prior.id != operation.id && prior.steps.any {
+                    it.productRequest != null && it.state in setOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN)
+                }
+            }) return failure(StoreErrorCode.IO_ERROR, "結果不明の商品操作を先に読戻しで確認してください。")
         }
-        val keys = operation.steps.flatMapTo(mutableSetOf()) { listOfNotNull(it.key, it.destination) }
-        if (snapshot.uploads.any { prior ->
-            prior.id != operation.id && prior.needsReadback && prior.steps.any { it.key in keys || it.destination in keys }
-        }) return failure(StoreErrorCode.IO_ERROR, "同じ対象の結果不明操作を先に読戻しで確認してください。")
-        return persist(operation, owner)
+        return if (existing != null) StoreResult.Success(existing) else persist(operation, owner)
     }
 
     private fun update(

@@ -74,6 +74,9 @@ internal class SavedUploadPlanner(private val origin: EditorDataService, private
                 else selection.copy(key = selection.key.copy(id = moved))
             if (selected.none { it.key == replacement.key }) selected += replacement
         }
+        if (selected.any { it.key.category == target.shops.dataType.categoryDirName } && destination.uploads.any { operation ->
+            operation.steps.any { it.productRequest != null && it.state in setOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN) }
+        }) fail(StoreErrorCode.IO_ERROR, "結果不明の商品操作を先に読戻しで確認してください。")
         includeRequiredItems(selected, records)
         val inputs = linkedMapOf<EditorDocumentKey, SavedUploadDocument>()
         val versions = linkedMapOf<EditorDocumentKey, Long>()
