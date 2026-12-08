@@ -191,8 +191,10 @@ class ShopSaveSessionTest {
                 requests += request
                 val roundTrip = HostAdapterCodec.decodeRequest(HostAdapterCodec.encodeRequest(request))
                 assertEquals(request, roundTrip)
+                val action = assertIs<HostAdapterAction.DirectoryManifests>(request.action)
+                val scopes = action.ids.map { if (it == "fixture") expected else HostDirectoryScope(it, "b".repeat(64)) }
                 val response = HostAdapterResponse(requestId = request.requestId, status = HostAdapterStatus.SUCCESS,
-                    result = HostAdapterResult.DirectoryManifests(listOf(expected)))
+                    result = HostAdapterResult.DirectoryManifests(scopes))
                 return HostAdapterCodec.decodeResponse(HostAdapterCodec.encodeResponse(response))
             }
         }
@@ -200,12 +202,19 @@ class ShopSaveSessionTest {
         assertFailsWith<IllegalArgumentException> { session.readDirectoryManifests(emptyList()) }
         assertFailsWith<IllegalArgumentException> { session.readDirectoryManifests((1..33).map { "dir$it" }) }
         assertFailsWith<IllegalArgumentException> { session.readDirectoryManifests(listOf("")) }
+        assertFailsWith<IllegalArgumentException> { session.readDirectoryManifests(listOf("fixture", "fixture")) }
         assertTrue(requests.isEmpty())
 
         val response = session.readDirectoryManifests(listOf("fixture"))
         assertEquals(HostAdapterStatus.SUCCESS, response.status)
         assertEquals(listOf(expected), assertIs<HostAdapterResult.DirectoryManifests>(response.result).scopes)
         assertEquals(HostAdapterAction.DirectoryManifests(listOf("fixture")), requests.single().action)
+
+        val multiResponse = session.readDirectoryManifests(listOf("fixture", "other"))
+        assertEquals(HostAdapterStatus.SUCCESS, multiResponse.status)
+        assertEquals(listOf(expected, HostDirectoryScope("other", "b".repeat(64))),
+            assertIs<HostAdapterResult.DirectoryManifests>(multiResponse.result).scopes)
+        assertEquals(2, requests.size)
     }
 
     @Test fun `ShopEditorStoreは32件超のディレクトリを分割送信し途中失敗時は全体を失敗させる`() {

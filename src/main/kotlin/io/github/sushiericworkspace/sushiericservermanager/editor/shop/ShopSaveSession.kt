@@ -55,9 +55,18 @@ class ShopSaveSession(private val transport: ShopTransport, private val pendingF
         return transport.execute(request).also { require(it.requestId == request.requestId && it.version == 1) }
     }
 
+    /**
+     * 指定したディレクトリ群のmanifestを取得します。I/O workerから呼び出してください。
+     *
+     * @param ids 取得対象の完全ディレクトリID一覧（1..32件、重複なし、256文字以下の有効な[PublicId]）
+     * @return Hostから返されたディレクトリmanifest応答
+     * @throws IllegalArgumentException [ids]の件数・重複・ID形式・world整合のいずれかが不正な場合
+     * @throws IllegalStateException FXアプリケーションスレッドから呼び出した場合
+     */
     fun readDirectoryManifests(ids: List<String>): HostAdapterResponse {
         requireIoThread()
         require(ids.size in 1..32) { "ディレクトリmanifestの指定件数は1..32件です。" }
+        require(ids.distinct().size == ids.size) { "ディレクトリmanifestの指定IDが重複しています。" }
         ids.forEach { require(it.length <= 256 && PublicId.isValidFull(it)) { "ディレクトリIDが不正です: $it" } }
         val request = HostAdapterRequest(requestId = UUID.randomUUID().toString(),
             worldUuid = currentWorld(), action = HostAdapterAction.DirectoryManifests(ids))
