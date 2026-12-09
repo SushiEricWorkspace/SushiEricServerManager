@@ -7,6 +7,7 @@ import java.io.OutputStream
 import java.nio.file.Path
 import java.nio.file.Files
 import java.io.ByteArrayOutputStream
+import java.util.Objects
 import java.util.concurrent.TimeUnit
 
 /** 一つの固定helperのstdioと終了観測。closeはstdinをEOFにしてから所有するchannelだけを解放します。 */
@@ -74,9 +75,9 @@ internal fun sshHostChannel(client: SSHClient, reference: PostgresHostReference,
     val session = client.startSession()
     val command = try { session.exec(commandLine) } catch (failure: Exception) { session.close(); throw failure }
     return object : HostChannel {
-        override val input = command.inputStream
+        override val input = guardZeroLengthRead(command.inputStream)
         override val output = command.outputStream
-        override val error = command.errorStream
+        override val error = guardZeroLengthRead(command.errorStream)
         override fun awaitExit(timeoutMillis: Long): Int {
             command.join(timeoutMillis, TimeUnit.MILLISECONDS)
             return requireNotNull(command.exitStatus) { "SSH Host helperの終了を確認できません。" }
@@ -86,4 +87,19 @@ internal fun sshHostChannel(client: SSHClient, reference: PostgresHostReference,
             finally { try { command.close() } finally { session.close() } }
         }
     }
+}
+
+/**
+ * `sshj`の`ChannelInputStream.read(byte[], int, int)`が`len == 0`で待機する挙動を防ぎ、
+ * JDKの`InputStream`契約どおり境界検査の直後に`0`を返します。
+ */
+internal fun guardZeroLengthRead(source: InputStream): InputStream = object : InputStream() {
+    override fun read(): Int = source.read()
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        Objects.checkFromIndexSize(off, len, b.size)
+        if (len == 0) return 0
+        return source.read(b, off, len)
+    }
+    override fun available(): Int = source.available()
+    override fun close() = source.close()
 }
