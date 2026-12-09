@@ -24,7 +24,8 @@ import kotlin.test.*
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class PostgresPortIntegrationTest {
-    private val work = Path.of(System.getProperty("postgresPortWorkRoot")).toAbsolutePath().normalize()
+    private val rawWork = Path.of(System.getProperty("postgresPortWorkRoot"))
+    private lateinit var work: Path
     private lateinit var run: Path
     private lateinit var pg: EmbeddedPostgres
     private var port = 0
@@ -32,8 +33,7 @@ class PostgresPortIntegrationTest {
     private val transports = mutableListOf<ShopTransport>()
 
     @BeforeAll fun start() {
-        require(work in setOf(Path.of("F:/codex-tmp/pg-manager-334"), Path.of("F:/codex-tmp/pg-manager-334-mgmt"),
-            Path.of("F:/codex-tmp/pg-manager-334-formal"), Path.of("F:/codex-tmp/pg-manager-347-formal")))
+        work = validateWorkRoot(rawWork)
         run = Files.createTempDirectory(work, "pg-integration-").toRealPath()
         val forbidden = setOf(26335, 26336, 26345, 26346, 26350, 26351) + (25770..25779)
         port = generateSequence {
@@ -85,14 +85,62 @@ class PostgresPortIntegrationTest {
             }
         }
     }
+    private fun validateWorkRoot(candidate: Path): Path {
+        require(candidate.isAbsolute && candidate.normalize() == candidate) {
+            "postgresPortWorkRootは正規化済みの絶対パスで指定してください: $candidate"
+        }
+        var current: Path? = candidate
+        while (current != null) {
+            require(!Files.exists(current.resolve(".git"))) {
+                "リポジトリまたはworktree配下はpostgresPortWorkRootに使用できません: $candidate"
+            }
+            val managerDir = current.resolve("manager")
+            require(
+                !Files.exists(managerDir.resolve("INITIALIZED")) &&
+                    !Files.exists(managerDir.resolve("registry.sqlite")) &&
+                    !Files.exists(managerDir.resolve("inventory.json"))
+            ) {
+                "分離管理root配下はpostgresPortWorkRootに使用できません: $candidate"
+            }
+            current = current.parent
+        }
+        Files.createDirectories(candidate)
+        val real = candidate.toRealPath()
+        require(real == candidate) {
+            "シンボリックリンクを含むパスはpostgresPortWorkRootに使用できません: $candidate (real=$real)"
+        }
+        return real
+    }
+
+    private fun hostJavaExecutable(): String {
+        val executable = if (System.getProperty("os.name").startsWith("Windows")) "bin/java.exe" else "bin/java"
+        return Path.of(System.getProperty("postgresPortHostJavaHome"), executable).toString()
+    }
+
     private fun protect(path: Path) {
-        val process = ProcessBuilder(Path.of(System.getenv("SystemRoot"), "System32/icacls.exe").toString(),
-            path.toString(), "/inheritance:r", "/q").redirectOutput(ProcessBuilder.Redirect.DISCARD)
-            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
-        check(process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0)
         val view = Files.getFileAttributeView(path, AclFileAttributeView::class.java)
-        view.acl = listOf(AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(view.owner)
-            .setPermissions(AclEntryPermission.entries.toSet()).build())
+        if (view != null) {
+            val process = ProcessBuilder(Path.of(System.getenv("SystemRoot"), "System32/icacls.exe").toString(),
+                path.toString(), "/inheritance:r", "/q").redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+            check(process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0)
+            view.acl = listOf(AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(view.owner)
+                .setPermissions(AclEntryPermission.entries.toSet()).build())
+            return
+        }
+        check(System.getProperty("os.name") == "Mac OS X") {
+            "秘密領域の保護に対応していないOSです: ${System.getProperty("os.name")}"
+        }
+        val permissions = if (Files.isDirectory(path)) {
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE)
+        } else {
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+        }
+        Files.setPosixFilePermissions(path, permissions)
+        val chmod = ProcessBuilder("/bin/chmod", "-N", path.toString())
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        check(chmod.waitFor(10, TimeUnit.SECONDS) && chmod.exitValue() == 0)
     }
 
     @Test fun `固定HostZIPでLocal連続編集と照合とPG容量失敗を検証する`() {
@@ -148,7 +196,7 @@ class PostgresPortIntegrationTest {
             Files.write(config, PostgresOfflineLookupCodec.encodeSettings(hostSettings))
             val current = world.resolve("sushieric/run-state-v2/current.json")
             fun reference() = PostgresHostReference(runState = Files.readString(current), shop = hostSettings.shop,
-                javaExecutable = Path.of(System.getProperty("postgresPortHostJavaHome"), "bin/java.exe").toString(),
+                javaExecutable = hostJavaExecutable(),
                 runtimeDirectory = work.resolve("host-runtime").toString(), settingsFile = config.toString())
             // NEW_GAMEは正常なゲーム保存ではなく、Hで空履歴へ読み替えません。
             assertFails { LocalHistorySource(reference()).open() }

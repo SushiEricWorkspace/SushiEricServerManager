@@ -43,9 +43,9 @@ DB送信先は受付時の接続に固定し、送信先の呼出しでは相関
 
 ## 検証と正式化
 
-`scripts/verify-postgres-port.py`はWindowsで正式版DataModel 0.5.0（Host adapterを含む）とCombatCore 0.3.0を検証します。`--repository`と`--core-repository`に正式成果物を保存した絶対Maven repository、`--work-root`に専用作業領域、`--java-home`にJDK25を指定します。DataModel JAR/POM、Host ZIP/POM、Core JAR/POM/moduleの7件をRelease添付`input-lock.json`由来の固定SHA-256と照合します。Gradleでも実解決したDataModel/Host/CoreのhashとCoreが参照するDataModel版を検査し、`build/reports/postgres-port-inputs.txt`と`combat-core-dependencies.properties`へ記録します。task版の混入・DataModel版差は許可しません。包装・releaseはこの検証モードの対象外です。
+`scripts/verify-postgres-port.py`はWindows amd64およびmacOS arm64で正式版DataModel 0.5.0（Host adapterを含む）とCombatCore 0.3.0を検証します。`--repository`と`--core-repository`に正式成果物を保存した絶対Maven repository、`--work-root`に専用作業領域（シンボリックリンクを含まない正規化済み絶対pathで、リポジトリ/worktreeや分離管理root配下でないディレクトリ）、`--java-home`にJDK25を指定します。DataModel JAR/POM、Host ZIP/POM、Core JAR/POM/moduleの7件をRelease添付`input-lock.json`由来の固定SHA-256と照合します。Gradleでも実解決したDataModel/Host/CoreのhashとCoreが参照するDataModel版を検査し、`build/reports/postgres-port-inputs.txt`と`combat-core-dependencies.properties`へ記録します。task版の混入・DataModel版差は許可しません。包装・releaseはこの検証モードの対象外です。
 
-通常unitと非表示JavaFX/FXML、Local/SSHのframe/EOF・timeout・旧応答、固定Host ZIP/JDK21＋専用PG18.7で履歴と編集・注入拒否・容量失敗を検証します。PG試験は`postgresPortTest`を指定し、`--host-java-home`も必須です。RAM24GiB・C:100GiBの資源ゲートとtask専用port・正常停止確認を使用します。通常buildのRAMは16GiB以上です。
+通常unitと非表示JavaFX/FXML、Local/SSHのframe/EOF・timeout・旧応答、固定Host ZIP/JDK21＋専用PG18.7で履歴と編集・注入拒否・容量失敗を検証します。PG試験は`postgresPortTest`を指定し、`--host-java-home`も必須です。資源ゲートはWindowsで空きRAM 24GiB（通常buildは16GiB以上）・作業root対象ボリューム空き100GiB以上、macOS arm64で`vm_stat`の`(free + inactive + speculative)`に基づく空きRAM 6GiB以上・作業root対象ボリューム空き30GiB以上を使用し、task専用port・正常停止確認を使用します。
 
 非表示検証には[JavaFX同梱のHeadless実装](https://openjfx.io/highlights/26/)を使用します。runnerは`glass.platform=headless`とsoftware描画を固定し、実際のGlass実装も試験で照合します。追加のMonocle配布物への依存はなく、Monocleそのものの実行結果とは区別します。
 
