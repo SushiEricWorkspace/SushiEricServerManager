@@ -1,10 +1,26 @@
 package io.github.sushiericworkspace.sushiericservermanager.communication.database
 
 import io.github.sushiericworkspace.sushiericdatamodel.database.host.*
+import net.schmizz.sshj.DefaultConfig
+import net.schmizz.sshj.SSHClient
+import net.schmizz.sshj.common.LoggerFactory
+import net.schmizz.sshj.connection.channel.Channel
+import net.schmizz.sshj.connection.channel.ChannelInputStream
+import net.schmizz.sshj.connection.channel.Window
+import net.schmizz.sshj.sftp.RemoteFile
+import net.schmizz.sshj.sftp.SFTPClient
+import net.schmizz.sshj.transport.Transport
+import org.mockito.Mockito.any
+import org.mockito.Mockito.anyInt
+import org.mockito.Mockito.anyLong
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.Objects
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal fun postgresReference() = PostgresHostReference(
     shop = io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunShopBinding("/approved/shop_data", "fixture-shop"),
@@ -14,10 +30,13 @@ internal fun postgresReference() = PostgresHostReference(
 /** stream上の実frameを復号し、テスト側が指定したHost応答だけを返します。 */
 internal class HostChannelFixture(
     val reference: PostgresHostReference = postgresReference(),
+    private val blockOnZeroLengthRead: Boolean = false,
     private val overrideResponse: (PostgresWriterCommand) -> PostgresWriterResponse? = { null }
 ) : HostChannel {
     val commands = mutableListOf<PostgresWriterCommand>()
-    private val incoming = LinkedBlockingQueue<Int>()
+    private val bufferLock = ReentrantLock()
+    private val bufferReady = bufferLock.newCondition()
+    private val incoming = ArrayDeque<Int>()
     private var session: String? = null
     private var hash = reference.status.sha256
     private var revision = reference.status.state.stateRevision
@@ -26,7 +45,28 @@ internal class HostChannelFixture(
     var closed = false
     override val error = ByteArrayInputStream(byteArrayOf())
     override val input = object : InputStream() {
-        override fun read(): Int = incoming.take()
+        override fun read(): Int = bufferLock.withLock {
+            while (incoming.isEmpty()) {
+                if (eof) return -1
+                bufferReady.await()
+            }
+            incoming.removeFirst()
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            Objects.checkFromIndexSize(off, len, b.size)
+            if (len == 0) {
+                if (blockOnZeroLengthRead) {
+                    bufferLock.withLock {
+                        while (incoming.isEmpty() && !eof) {
+                            bufferReady.await()
+                        }
+                    }
+                }
+                return 0
+            }
+            return super.read(b, off, len)
+        }
     }
     override val output = object : ByteArrayOutputStream() {
         override fun flush() {
@@ -64,22 +104,29 @@ internal class HostChannelFixture(
             }
             val frame = ByteArrayOutputStream()
             PostgresWriterCodec.writeFrame(frame, PostgresWriterCodec.encodeResponse(response))
-            frame.toByteArray().forEach { incoming.put(it.toInt() and 255) }
+            bufferLock.withLock {
+                frame.toByteArray().forEach { incoming.addLast(it.toInt() and 255) }
+                bufferReady.signalAll()
+            }
         }
-        override fun close() { eof = true; incoming.offer(-1) }
+        override fun close() {
+            bufferLock.withLock {
+                eof = true
+                bufferReady.signalAll()
+            }
+        }
     }
     override fun awaitExit(timeoutMillis: Long) = exit
     override fun close() { output.close(); closed = true }
 }
 
-internal fun stubSshRunState(client: net.schmizz.sshj.SSHClient, reference: PostgresHostReference) {
-    val sftp = org.mockito.Mockito.mock(net.schmizz.sshj.sftp.SFTPClient::class.java)
-    val file = org.mockito.Mockito.mock(net.schmizz.sshj.sftp.RemoteFile::class.java)
+internal fun stubSshRunState(client: SSHClient, reference: PostgresHostReference) {
+    val sftp = mock(SFTPClient::class.java)
+    val file = mock(RemoteFile::class.java)
     val bytes = reference.runState.encodeToByteArray()
-    org.mockito.Mockito.`when`(client.newSFTPClient()).thenReturn(sftp)
-    org.mockito.Mockito.`when`(sftp.open(reference.runStatePath().replace('\\', '/'))).thenReturn(file)
-    org.mockito.Mockito.`when`(file.read(org.mockito.Mockito.anyLong(), org.mockito.Mockito.any(ByteArray::class.java),
-        org.mockito.Mockito.anyInt(), org.mockito.Mockito.anyInt())).thenAnswer { call ->
+    `when`(client.newSFTPClient()).thenReturn(sftp)
+    `when`(sftp.open(reference.runStatePath().replace('\\', '/'))).thenReturn(file)
+    `when`(file.read(anyLong(), any(ByteArray::class.java), anyInt(), anyInt())).thenAnswer { call ->
         val offset = call.getArgument<Long>(0).toInt()
         if (offset >= bytes.size) -1 else {
             val target = call.getArgument<ByteArray>(1)
@@ -89,4 +136,14 @@ internal fun stubSshRunState(client: net.schmizz.sshj.SSHClient, reference: Post
             length
         }
     }
+}
+
+internal fun createRealChannelInputStream(): ChannelInputStream {
+    val channel = mock(Channel::class.java)
+    val transport = mock(Transport::class.java)
+    `when`(channel.loggerFactory).thenReturn(LoggerFactory.DEFAULT)
+    `when`(channel.localMaxPacketSize).thenReturn(32_768)
+    `when`(transport.config).thenReturn(DefaultConfig())
+    val window = Window.Local(1024L * 1024L, 32_768, LoggerFactory.DEFAULT)
+    return ChannelInputStream(channel, transport, window)
 }
