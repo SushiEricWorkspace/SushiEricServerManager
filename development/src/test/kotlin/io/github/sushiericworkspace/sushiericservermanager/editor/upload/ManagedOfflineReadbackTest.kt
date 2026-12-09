@@ -184,13 +184,18 @@ class ManagedOfflineReadbackTest {
                 EditorView::class.java.getDeclaredMethod("switchSource", EditorDataService::class.java)
                     .apply { isAccessible = true }.invoke(editor, f.service)
             }
-            awaitCondition { onFx { !main.loadingRunning } }
+            val dataServiceField = EditorView::class.java.getDeclaredField("dataService").apply { isAccessible = true }
+            awaitCondition {
+                onFx { !main.loadingRunning && !main.operationRunning && dataServiceField.get(editor) === f.service }
+            }
+            f.service.submitIo {}.get(10, TimeUnit.SECONDS)
             assertTrue(f.peer.calls.none { call ->
                 call.first == "writer-io" && call.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host") &&
                     HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
                         .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.DirectoryManifests
             }, "初期表示ではDirectoryManifestsを送らない")
 
+            f.service.submitIo {}.get(10, TimeUnit.SECONDS)
             f.peer.calls.clear()
             onFx {
                 EditorView::class.java.getDeclaredMethod("synchronizeAll").apply { isAccessible = true }.invoke(editor)
