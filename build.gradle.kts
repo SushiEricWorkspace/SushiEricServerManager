@@ -830,13 +830,29 @@ if (postgresPortValidation) {
     }
     configurations[postgresPortTest.implementationConfigurationName].extendsFrom(configurations.testImplementation.get())
     configurations[postgresPortTest.runtimeOnlyConfigurationName].extendsFrom(configurations.testRuntimeOnly.get())
+    val osName = System.getProperty("os.name")
+    val osArch = System.getProperty("os.arch")
+    val pgBinary = when {
+        osName.startsWith("Windows") && (osArch == "amd64" || osArch == "x86_64") -> Triple(
+            "io.zonky.test.postgres:embedded-postgres-binaries-windows-amd64:18.7.0",
+            "embedded-postgres-binaries-windows-amd64-18.7.0.jar",
+            "789d0261833f6c1fc9ea9e0a882ba5ef5d49366144516a44ed6fd7461d08c3f8"
+        )
+        osName == "Mac OS X" && osArch == "aarch64" -> Triple(
+            "io.zonky.test.postgres:embedded-postgres-binaries-darwin-arm64v8:18.7.0",
+            "embedded-postgres-binaries-darwin-arm64v8-18.7.0.jar",
+            "42b3812af4fd991ba3b06378590069b082a5912c77ee35b54b25800fcfc52af1"
+        )
+        else -> null
+    }
     dependencies {
         add(postgresPortTest.implementationConfigurationName, "io.zonky.test:embedded-postgres:2.2.2") {
             exclude(group = "io.zonky.test.postgres")
         }
         add(postgresPortTest.implementationConfigurationName, "org.postgresql:postgresql:42.7.14")
-        add(postgresPortTest.runtimeOnlyConfigurationName,
-            "io.zonky.test.postgres:embedded-postgres-binaries-windows-amd64:18.7.0")
+        if (pgBinary != null) {
+            add(postgresPortTest.runtimeOnlyConfigurationName, pgBinary.first)
+        }
     }
     tasks.register<Test>("postgresPortTest") {
         dependsOn(verifyPort)
@@ -847,11 +863,20 @@ if (postgresPortValidation) {
         systemProperty("postgresPortWorkRoot", work.get())
         systemProperty("postgresPortHostJavaHome", hostJava.get())
         doFirst {
+            val (_, binaryJarName, binarySha256) = pgBinary
+                ?: error("postgresPortTestはWindows amd64またはmacOS arm64のみ対応しています: os.name=$osName, os.arch=$osArch")
+            val workPath = Path.of(work.get()).toAbsolutePath().normalize()
+            val tmpDir = Files.createDirectories(workPath.resolve("tmp")).toRealPath().toString()
+            systemProperty("java.io.tmpdir", tmpDir)
+            environment.keys.filter { it.startsWith("PG") }.toList().forEach { environment.remove(it) }
+            environment("TEMP", tmpDir)
+            environment("TMP", tmpDir)
+            environment("TMPDIR", tmpDir)
             val destination = File(work.get(), "host-runtime")
             copy { from(zipTree(hostRuntime.singleFile)); into(destination) }
             val hashes = mapOf(
                 "embedded-postgres-2.2.2.jar" to "9b1722ccfbfb441b7b1440edd35c1a229b173d82ab25d6111dd8642b48ba66fa",
-                "embedded-postgres-binaries-windows-amd64-18.7.0.jar" to "789d0261833f6c1fc9ea9e0a882ba5ef5d49366144516a44ed6fd7461d08c3f8")
+                binaryJarName to binarySha256)
             hashes.forEach { (name, expected) ->
                 val artifact = classpath.files.single { it.name == name }
                 check(MessageDigest.getInstance("SHA-256").digest(artifact.readBytes())
