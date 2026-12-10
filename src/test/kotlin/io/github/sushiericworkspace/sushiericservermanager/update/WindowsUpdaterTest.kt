@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 /**
  * Windows用のUpdaterのスクリプトを、本物のPowerShellで実行して確かめます。
  *
- * インストーラーとManagerの起動ファイルは、動作を真似た`.cmd`に置き換えます。
+ * インストーラーとManagerの起動ファイルは、コンソール窓を開かないGUIサブシステムの疑似`.exe`に置き換えます。
  * 疑似インストーラーは、jpackageのMSIと同じように、成功時にインストール先のフォルダ全体を削除します。
  */
 class WindowsUpdaterTest {
@@ -22,8 +22,9 @@ class WindowsUpdaterTest {
         val dataDirectory = root.resolve("install").apply { mkdirs() }
         val resultFile = dataDirectory.resolve("update-result.json")
         val relaunchMarker = root.resolve("relaunched.txt")
-        val appExe = dataDirectory.resolve("Manager.cmd")
-        val installer = root.resolve("installer.cmd")
+        val relaunchPidFile = root.resolve("relaunched.pid")
+        val appExe = dataDirectory.resolve("Manager.exe")
+        val installer = root.resolve("installer.exe")
 
         fun seed() {
             dataDirectory.resolve("app").mkdirs()
@@ -35,14 +36,40 @@ class WindowsUpdaterTest {
             dataDirectory.resolve("ssh").resolve("known_hosts").writeText("host key")
             dataDirectory.resolve("offline").resolve("item_data").mkdirs()
             dataDirectory.resolve("offline").resolve("item_data").resolve("sword.yml").writeText("id: sword")
-            appExe.writeText("@echo off\r\necho relaunched> \"${relaunchMarker.absolutePath}\"\r\n")
+            WindowsGuiStubCompiler.writeMarkerExe(appExe, relaunchMarker, "relaunched", relaunchPidFile)
         }
 
         /** MSIと同じく、成功時にインストール先を空にしてから、新しいManagerを置く。 */
         fun installerThat(exitCode: Int, wipe: Boolean) {
-            val wipeCommand = if (wipe) "for /d %%d in (\"${dataDirectory.absolutePath}\\*\") do rmdir /s /q \"%%d\"\r\n" +
-                "del /q \"${dataDirectory.absolutePath}\\*.json\"\r\n" else ""
-            installer.writeText("@echo off\r\n$wipeCommand" + "exit /b $exitCode\r\n")
+            val wipeBlock = if (wipe) {
+                check(dataDirectory.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()))
+                """
+                    string dataDir = ${WindowsGuiStubCompiler.csString(dataDirectory.absolutePath)};
+                    foreach (string dir in Directory.GetDirectories(dataDir))
+                    {
+                        Directory.Delete(dir, true);
+                    }
+                    foreach (string file in Directory.GetFiles(dataDir, "*.json"))
+                    {
+                        File.Delete(file);
+                    }
+                """.trimIndent()
+            } else {
+                ""
+            }
+            val source = """
+                using System.IO;
+
+                internal static class Program
+                {
+                    public static int Main()
+                    {
+                        $wipeBlock
+                        return $exitCode;
+                    }
+                }
+            """.trimIndent()
+            WindowsGuiStubCompiler.compile(installer, source)
         }
 
         fun run(processId: Long = NO_SUCH_PROCESS): UpdateResult? {
@@ -52,12 +79,15 @@ class WindowsUpdaterTest {
             val output = process.inputStream.bufferedReader().readText()
             check(process.waitFor(60, TimeUnit.SECONDS)) { "スクリプトが終了しません" }
             check(process.exitValue() == 0) { "スクリプトが失敗しました: $output" }
-            // 再起動は別プロセスのため、少し待つ。
-            repeat(50) { if (!relaunchMarker.exists()) Thread.sleep(100) }
+            // 再起動は別プロセスのため、マーカー出力とプロセス終了まで待つ。
+            WindowsGuiStubCompiler.waitForMarkerAndExit(relaunchMarker, relaunchPidFile)
             return UpdateResultStore(resultFile).read()
         }
 
-        fun close() = root.deleteRecursively()
+        fun close() {
+            WindowsGuiStubCompiler.waitForProcessExit(relaunchPidFile)
+            assertTrue(root.deleteRecursively(), "一時ディレクトリを削除できませんでした: ${root.absolutePath}")
+        }
     }
 
     private companion object {
