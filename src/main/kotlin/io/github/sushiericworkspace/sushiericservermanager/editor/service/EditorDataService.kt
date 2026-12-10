@@ -62,7 +62,8 @@ class EditorDataService(
     val autoSaveDirectory: File = FilePath.AUTOSAVE_DIR.toFile(),
     private val documentDirectory: File = autoSaveDirectory.resolve("documents"),
     private val localDirectory: File = autoSaveDirectory.resolve("offline"),
-    private val legacyAutoSaveRoots: List<File> = listOf(autoSaveDirectory)
+    private val legacyAutoSaveRoots: List<File> = listOf(autoSaveDirectory),
+    private val lookupOnlyOverride: Boolean? = null
 ) {
     constructor(ssh: SshManager) : this(RemoteEditorDataStore(ssh), localDirectory = FilePath.OFFLINE_DIR.toFile())
 
@@ -161,7 +162,7 @@ class EditorDataService(
 
     private val importedLocalStore by lazy {
         val local = sourceStore
-        if (local.kind != EditorDataStoreKind.LOCAL) StoreResult.Success(local)
+        if (isLookupOnly || local.kind != EditorDataStoreKind.LOCAL) StoreResult.Success(local)
         else OfflineWorkspaceMigrator(checkNotNull(local.offlineDirectory))
             .copyToCurrent(documentDirectory.resolve("imports").resolve(UUID.randomUUID().toString()))
     }
@@ -171,8 +172,10 @@ class EditorDataService(
     private val localCompanion = lazy {
         if (!isRemote) this else EditorDataService(
             LocalEditorDataStore(localDirectory),
-            documentDirectory.parentFile, documentDirectory, localDirectory,
-            (legacyAutoSaveRoots + documentDirectory.parentFile).distinct())
+            if (isLookupOnly) autoSaveDirectory else documentDirectory.parentFile,
+            documentDirectory, localDirectory,
+            if (isLookupOnly) emptyList() else (legacyAutoSaveRoots + documentDirectory.parentFile).distinct(),
+            lookupOnlyOverride = isLookupOnly)
     }
     internal val localService: EditorDataService get() = localCompanion.value
 
@@ -203,6 +206,9 @@ class EditorDataService(
 
     val isRemote: Boolean
         get() = store.kind == EditorDataStoreKind.REMOTE
+
+    val isLookupOnly: Boolean
+        get() = lookupOnlyOverride ?: sourceStore.isLookupOnly
 
     val cacheIdentity: String
         get() = documentSource.directory
@@ -273,7 +279,10 @@ class EditorDataService(
 
         /** 編集文字列だけを同じI/Oキューへ退避し、保存済み・基準を進めません。 */
         internal fun backup(text: String, version: LocalDocumentVersion): CompletableFuture<StoreResult<LocalDocumentRecord>> =
-            submitIo { publishText(version) { it.copy(editing = text, original = it.saved) } }
+            submitIo {
+                if (isLookupOnly) StoreResult.Success(LocalDocumentRecord(version.key, revision = version.revision, editing = text))
+                else publishText(version) { it.copy(editing = text, original = it.saved) }
+            }
 
         /** 確認済みの取得だけを適用し、未送信の保存済み本文と編集中の本文は保持します。 */
         internal fun acceptFetched(version: LocalDocumentVersion, latest: String?, editing: String): StoreResult<LocalDocumentRecord> =
@@ -287,6 +296,7 @@ class EditorDataService(
 
         private fun publishText(version: LocalDocumentVersion,
                                 update: (LocalDocumentRecord) -> LocalDocumentRecord): StoreResult<LocalDocumentRecord> = synchronized(ioLock) {
+            if (isLookupOnly) return@synchronized StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED))
             val key = EditorDocumentKey(documentSource, "text", relativePath)
             check(version.key == key) { "テキスト文書の観測元が一致しません。" }
             val snapshot = when (val loaded = documents.read()) {
@@ -315,7 +325,7 @@ class EditorDataService(
 
         /** 既存の編集用Serializerを使用し、正式保存の完成データ制約を適用しません。 */
         internal fun encodeDocument(data: T): String {
-            val directory = documentDirectory.parentFile.resolve("document-codec")
+            val directory = (if (isLookupOnly) autoSaveDirectory else documentDirectory.parentFile).resolve("document-codec")
             Files.createDirectories(directory.toPath())
             val temporary = Files.createTempFile(directory.toPath(), ".document-", ".yml").toFile()
             return try {
@@ -329,7 +339,7 @@ class EditorDataService(
         }
 
         internal fun decodeDocument(id: String, text: String): T {
-            val directory = documentDirectory.parentFile.resolve("document-codec")
+            val directory = (if (isLookupOnly) autoSaveDirectory else documentDirectory.parentFile).resolve("document-codec")
             Files.createDirectories(directory.toPath())
             val temporary = Files.createTempFile(directory.toPath(), ".document-", ".yml").toFile()
             return try {
@@ -365,6 +375,7 @@ class EditorDataService(
             id: String,
             update: (LocalDocumentRecord) -> LocalDocumentRecord
         ): StoreResult<LocalDocumentRecord> = synchronized(ioLock) {
+            if (isLookupOnly) return@synchronized StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED, id))
             val snapshot = when (val loaded = documents.read()) {
                 is StoreResult.Success -> loaded.value
                 is StoreResult.Failure -> return@synchronized loaded
@@ -402,6 +413,7 @@ class EditorDataService(
 
         /** 明示選択した旧退避を編集層へ取り込み、保存済み・取得基準と原本は保持します。 */
         internal fun restoreLegacyBackup(location: String): StoreResult<List<LocalDocumentRecord>> = synchronized(ioLock) {
+            if (isLookupOnly) return@synchronized StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED))
             try {
                 val candidate = checkNotNull(legacyBackupCandidates().firstOrNull { it.location == location }) {
                     "選択した旧退避がありません。"
@@ -462,6 +474,7 @@ class EditorDataService(
             directories: List<String>? = null,
             directoryManifests: List<HostDirectoryScope>? = null
         ): StoreResult<List<LocalDocumentRecord>> = synchronized(ioLock) {
+            if (isLookupOnly) return@synchronized StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED))
             val category = dataType.categoryDirName
             val records = previous.documents.filter { it.key.category == category }.associateBy { it.key.id }
             val referenceChanges = linkedMapOf<String, MutableItemBaseData?>()
@@ -511,6 +524,7 @@ class EditorDataService(
             pending: PendingStoreOperationRecord? = null, deleted: Boolean = false,
             versions: Map<String, LocalDocumentVersion> = emptyMap()
         ): StoreResult<LocalDocumentRecord> = synchronized(ioLock) {
+            if (isLookupOnly) return@synchronized StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED, id))
             val text = try { encodeDocument(data) } catch (error: Exception) {
                 return@synchronized StoreResult.Failure(StoreError(StoreErrorCode.IO_ERROR, id, cause = error))
             }
@@ -568,6 +582,7 @@ class EditorDataService(
             submitBackupIo { persistDocumentBackup(snapshot) }
 
         private fun persistDocumentBackup(snapshot: LocalBackupSnapshot<T>): Boolean {
+            if (isLookupOnly) return true
             val before = when (val loaded = documents.read()) {
                 is StoreResult.Success -> loaded.value
                 is StoreResult.Failure -> return false
@@ -729,6 +744,7 @@ class EditorDataService(
         } is StoreResult.Success
 
         fun clearLocalBackupsExcept(idsToKeep: Set<String> = emptySet()) {
+            if (isLookupOnly) return
             synchronized(ioLock) {
                 val records = when (val loaded = localDocuments()) {
                     is StoreResult.Success -> loaded.value.filter { it.key.id !in idsToKeep && it.unsaved }
@@ -765,6 +781,7 @@ class EditorDataService(
             }
 
         internal fun savePendingStoreOperations(operations: Collection<PendingStoreOperationRecord>): Boolean = synchronized(ioLock) {
+            if (isLookupOnly) return@synchronized true
             val records = when (val loaded = localDocuments()) {
                 is StoreResult.Success -> loaded.value.associateBy { it.key.id }
                 is StoreResult.Failure -> return@synchronized false

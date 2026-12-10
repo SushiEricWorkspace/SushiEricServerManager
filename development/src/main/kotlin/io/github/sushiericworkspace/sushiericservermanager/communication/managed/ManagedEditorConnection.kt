@@ -26,7 +26,7 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
     override fun open(): EditorDataService {
         check(!offlineOpenFailed) { "結果不明の停止中PG接続は再利用できません。" }
         lookupBackup?.let { backup ->
-            require(backup.documents.isDirectory && backup.local.isDirectory)
+            require(backup.documents.isDirectory && (backup.local == null || backup.local.isDirectory))
             val active = ManagedSession.restoreLookup(profile, backup.original, lookupClient)
             session = active
             val store = ManagedEditorDataStore(active, compatibility)
@@ -37,7 +37,7 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
                 throw error
             }
             return EditorDataService(store, active.autoSaveDirectory, documentDirectory = backup.documents,
-                localDirectory = backup.local, legacyAutoSaveRoots = emptyList())
+                localDirectory = backup.local ?: active.offlineDirectory, legacyAutoSaveRoots = emptyList())
         }
         val active = try {
             ManagedSession.open(profile, FilePath.dataDirectory().toPath(),
@@ -77,8 +77,8 @@ class ManagedEditorConnection(private val profile: ManagedProfile, private val l
     override fun abort() { session?.holdUnknown(); lease?.abort() }
 }
 
-/** 元保存元/宛先の共通文書領域とローカル保存先をそのまま使う、明示選択された照合入力です。 */
-data class ManagedLookupBackup(val original: File, val documents: File, val local: File)
+/** 元保存元/宛先の共通文書領域をそのまま使う、明示選択された照合入力です。 */
+data class ManagedLookupBackup(val original: File, val documents: File, val local: File? = null)
 
 /** 既知apphome直下の管理退避だけを候補元にし、別rootへのリンクはたどりません。 */
 internal fun legacyManagedBackupRoots(appHome: File): List<File> {

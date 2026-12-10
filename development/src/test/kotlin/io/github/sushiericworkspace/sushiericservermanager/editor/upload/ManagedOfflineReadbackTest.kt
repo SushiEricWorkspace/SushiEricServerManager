@@ -791,6 +791,328 @@ class ManagedOfflineReadbackTest {
         assertContentEquals(raw, backup.original.readBytes())
     }
 
+    private fun snapshotDirectory(root: java.io.File): Map<String, ByteArray?> {
+        val result = sortedMapOf<String, ByteArray?>()
+        if (!root.exists()) return result
+        root.walkTopDown().forEach { file ->
+            val relative = root.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+            if (relative.isNotEmpty()) {
+                result[relative] = if (file.isFile) file.readBytes() else null
+            }
+        }
+        return result
+    }
+
+    private fun assertDirectoryUnchanged(expected: Map<String, ByteArray?>, root: java.io.File, label: String) {
+        val actual = snapshotDirectory(root)
+        assertEquals(expected.keys, actual.keys, "$label のファイル・ディレクトリ構成が変わりました")
+        for ((path, bytes) in expected) {
+            if (bytes == null) assertNull(actual[path], "$label/$path がディレクトリではなくなりました")
+            else assertContentEquals(bytes, assertNotNull(actual[path], "$label/$path がファイルではなくなりました"), "$label/$path の内容が変わりました")
+        }
+    }
+
+    @Test fun `offline領域がない環境でManagedLookupBackupのlocal省略から照合接続を開ける`() = withFixture { f ->
+        f.pending("closed")
+        f.service.closeIo()
+        f.active = false
+        val root = f.session.workspace.parentFile.parentFile
+        val documentsDir = root.resolve("documents")
+        val originalFile = f.session.workspace.resolve("host-original.json")
+        assertFalse(root.resolve("offline").exists(), "offlineディレクトリは存在しない")
+        assertFalse(f.session.workspace.resolve("offline").exists(), "workspace/offlineは存在しない")
+
+        val connection = ManagedEditorConnection(f.profile,
+            lookupBackup = ManagedLookupBackup(originalFile, documentsDir), lookupClient = { f.peer })
+        val service = connection.open()
+        try {
+            assertTrue(service.isLookupOnly)
+            assertTrue(service.localService.isLookupOnly)
+            assertFalse(service.sourceStore.isWritable)
+            assertFalse(f.session.workspace.resolve("offline").exists(), "照合接続を開いてもofflineを作成しない")
+        } finally {
+            service.closeIo()
+            connection.close()
+        }
+    }
+
+    @Test fun `lookup専用照合の読戻し前後でhost-originalとshop-pendingとdocuments配下が1バイトも変わらない`() {
+        for (outcome in listOf(PostgresOfflineLookupOutcome.COMPLETE, PostgresOfflineLookupOutcome.NOT_FOUND)) withFixture { f ->
+            val operation = f.pending("closed")
+            f.service.closeIo()
+            f.active = false
+            val root = f.session.workspace.parentFile.parentFile
+            val documentsDir = root.resolve("documents")
+            val originalFile = f.session.workspace.resolve("host-original.json")
+            val pendingFile = f.session.workspace.resolve("shop-pending.json")
+            val lockFile = f.session.workspace.resolve("shop-pending.json.lock")
+            val originalBefore = originalFile.readBytes()
+            val pendingBefore = pendingFile.readBytes()
+            val documentsBefore = snapshotDirectory(documentsDir)
+            lockFile.delete()
+            assertFalse(lockFile.exists(), "照合前に.lockは存在しない")
+
+            f.peer.outcome = outcome
+            val connection = ManagedEditorConnection(f.profile,
+                lookupBackup = ManagedLookupBackup(originalFile, documentsDir), lookupClient = { f.peer })
+            val service = connection.open()
+            try {
+                // 未初期化カテゴリーへのアクセスや退避要求でも documents/imports 等を作らないこと
+                assertIs<StoreResult.Success<*>>(service.localService.items.listStoreResources())
+                assertIs<StoreResult.Success<*>>(service.localService.shops.listStoreResources())
+                val result = assertIs<StoreResult.Success<SavedUploadOperation>>(
+                    SavedUploadExecutor(service, service).readback(operation)).value
+                val expectedState = if (outcome == PostgresOfflineLookupOutcome.COMPLETE) SavedUploadState.CONFIRMED else SavedUploadState.UNKNOWN
+                assertEquals(expectedState, result.steps.single().state, outcome.name)
+            } finally {
+                service.closeIo()
+                connection.close()
+            }
+            assertContentEquals(originalBefore, originalFile.readBytes(), "${outcome.name}: host-original.json が変更された")
+            assertTrue(pendingFile.isFile, "${outcome.name}: shop-pending.json が削除された")
+            assertContentEquals(pendingBefore, pendingFile.readBytes(), "${outcome.name}: shop-pending.json が変更された")
+            assertFalse(lockFile.exists(), "${outcome.name}: shop-pending.json.lock が作成された")
+            assertDirectoryUnchanged(documentsBefore, documentsDir, "${outcome.name}: autosave/documents")
+        }
+    }
+
+    @Test fun `同じ入力でlookup専用照合を2回続けて行い2回とも同じ未解決要求で反映確認済みになる`() = withFixture { f ->
+        val operation = f.pending("closed")
+        f.service.closeIo()
+        f.active = false
+        val root = f.session.workspace.parentFile.parentFile
+        val documentsDir = root.resolve("documents")
+        val originalFile = f.session.workspace.resolve("host-original.json")
+        val pendingFile = f.session.workspace.resolve("shop-pending.json")
+        val originalBefore = originalFile.readBytes()
+        val pendingBefore = pendingFile.readBytes()
+        val documentsBefore = snapshotDirectory(documentsDir)
+
+        repeat(2) { attempt ->
+            val connection = ManagedEditorConnection(f.profile,
+                lookupBackup = ManagedLookupBackup(originalFile, documentsDir), lookupClient = { f.peer })
+            val service = connection.open()
+            try {
+                val unresolved = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value
+                    .uploads.filter { !it.complete }
+                assertEquals(1, unresolved.size, "${attempt + 1}回目に未解決要求が残っている")
+                assertEquals(operation.id, unresolved.single().id)
+                val result = assertIs<StoreResult.Success<SavedUploadOperation>>(
+                    SavedUploadExecutor(service, service).readback(unresolved.single())).value
+                assertTrue(result.complete, "${attempt + 1}回目が完了になる")
+                assertEquals(SavedUploadState.CONFIRMED, result.steps.single().state)
+                assertEquals("反映確認済み", result.steps.single().state.displayName)
+            } finally {
+                service.closeIo()
+                connection.close()
+            }
+        }
+        assertContentEquals(originalBefore, originalFile.readBytes())
+        assertContentEquals(pendingBefore, pendingFile.readBytes())
+        assertDirectoryUnchanged(documentsBefore, documentsDir, "2回照合後のautosave/documents")
+    }
+
+    @Test fun `保存元がローカルの文書0件状態からでもサーバー作業コピーの未解決要求を照合できる`() = withFixture { f ->
+        val operation = f.pending("closed")
+        f.service.closeIo()
+        f.active = false
+        val root = f.session.workspace.parentFile.parentFile
+        val documentsDir = root.resolve("documents")
+        val originalFile = f.session.workspace.resolve("host-original.json")
+        val pendingFile = f.session.workspace.resolve("shop-pending.json")
+        val originalBefore = originalFile.readBytes()
+        val pendingBefore = pendingFile.readBytes()
+        val documentsBefore = snapshotDirectory(documentsDir)
+
+        val connection = ManagedEditorConnection(f.profile,
+            lookupBackup = ManagedLookupBackup(originalFile, documentsDir), lookupClient = { f.peer })
+        val service = connection.open()
+        startFx()
+        onFx { EditorSession.notifications.beginSession("test-lookup-complete") }
+        var stage: Stage? = null
+        var logic: ShopEditorLogic? = null
+        try {
+            val loaded = onFx {
+                val loader = FXMLLoader(javaClass.getResource(AppScreen.BASE.fxml!!))
+                val rootNode = loader.load<Parent>()
+                val main = loader.getController<MainController>()
+                val s = Stage().apply { scene = Scene(rootNode, 1000.0, 750.0); show() }
+                val editor = ShopEditorLogic(main, service)
+                stage = s
+                logic = editor
+                editor.setupActions(main.actionButtonContainer)
+                editor.start()
+                Triple(s, main, editor)
+            }
+            val (_, main, editor) = loaded
+            awaitCondition { onFx { !main.loadingRunning } }
+            val dataServiceField = EditorView::class.java.getDeclaredField("dataService").apply { isAccessible = true }
+            assertSame(service, onFx { dataServiceField.get(editor) }, "lookup専用接続では初期保存元がサーバー作業コピーになる")
+            // 保存元を明示的にローカル（文書0件）へ切り替えてから読戻しを起動する
+            onFx {
+                EditorView::class.java.getDeclaredMethod("switchSource", EditorDataService::class.java)
+                    .apply { isAccessible = true }.invoke(editor, service.localService)
+            }
+            awaitCondition {
+                onFx { !main.loadingRunning && !main.operationRunning && dataServiceField.get(editor) === service.localService }
+            }
+            service.awaitIo()
+            assertTrue(assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.localService.documents.read()).value.documents.isEmpty())
+
+            onFx { editor.onUploadSaved(all = true, readback = true) }
+
+            // 1. 「アップロード要求の選択」ダイアログで対象要求を選び「この要求を確認」を押す
+            awaitCondition {
+                onFx {
+                    val dialogStage = Window.getWindows().toList().filterIsInstance<Stage>()
+                        .firstOrNull { it.title == "アップロード要求の選択" } ?: return@onFx false
+                    val pane = dialogStage.scene?.root as? DialogPane ?: return@onFx false
+                    val combo = pane.content.lookup(".combo-box") as? javafx.scene.control.ComboBox<*> ?: return@onFx false
+                    if (combo.items.isEmpty()) return@onFx false
+                    combo.selectionModel.selectFirst()
+                    val ok = pane.buttonTypes.first { it.buttonData == ButtonBar.ButtonData.OK_DONE }
+                    (pane.lookupButton(ok) as Button).fire()
+                    true
+                }
+            }
+            // 2. 「結果不明の読戻し」ダイアログで「読戻しで確認」を押す
+            awaitCondition {
+                onFx {
+                    val dialogStage = Window.getWindows().toList().filterIsInstance<Stage>()
+                        .firstOrNull { it.title == "結果不明の読戻し" } ?: return@onFx false
+                    val pane = dialogStage.scene?.root as? DialogPane ?: return@onFx false
+                    val ok = pane.buttonTypes.first { it.buttonData == ButtonBar.ButtonData.OK_DONE }
+                    (pane.lookupButton(ok) as Button).fire()
+                    true
+                }
+            }
+            // 3. 「アップロード結果」ダイアログに「反映確認済み」が表示される
+            var resultText = ""
+            awaitCondition {
+                onFx {
+                    val dialogStage = Window.getWindows().toList().filterIsInstance<Stage>()
+                        .firstOrNull { it.title == "アップロード結果" } ?: return@onFx false
+                    val pane = dialogStage.scene?.root as? DialogPane ?: return@onFx false
+                    resultText = (pane.content as? Label)?.text.orEmpty()
+                    val ok = pane.buttonTypes.first()
+                    (pane.lookupButton(ok) as Button).fire()
+                    true
+                }
+            }
+            assertTrue(resultText.contains("反映確認済み"), "結果ダイアログに反映確認済みが表示されない: $resultText")
+            val notices = onFx { EditorSession.notifications.snapshot() }
+            assertTrue(notices.any { it.scope.target == operation.id && it.text == "全件の反映を確認しました" },
+                "照合COMPLETE時の完了通知がありません: $notices")
+            assertTrue(notices.none { it.text.contains("結果不明") || it.text.contains("自動再送しません") },
+                "照合COMPLETE時に矛盾する結果不明通知が記録されました: $notices")
+            assertEquals(operation.id, assertIs<StoreResult.Success<LocalDocumentSnapshot>>(service.documents.read()).value
+                .uploads.single { !it.complete }.id)
+        } finally {
+            logic?.let { editor ->
+                val closed = CompletableFuture<Boolean>()
+                onFx {
+                    Window.getWindows().toList().filterIsInstance<Stage>().filter { it !== stage }.forEach(Stage::close)
+                    editor.onClose { closed.complete(it) }
+                }
+                closed.get(15, TimeUnit.SECONDS)
+            }
+            stage?.let { s -> onFx { s.close() } }
+            onFx { EditorSession.notifications.endSession() }
+            service.closeIo()
+            connection.close()
+        }
+        assertContentEquals(originalBefore, originalFile.readBytes())
+        assertContentEquals(pendingBefore, pendingFile.readBytes())
+        assertDirectoryUnchanged(documentsBefore, documentsDir, "ローカル保存元から照合後のautosave/documents")
+    }
+
+    @Test fun `照合中にMod設定を開いた状態でprepareCloseが成功しバックアップへ書き込まない`() = withFixture { f ->
+        f.pending("closed")
+        f.service.closeIo()
+        f.active = false
+        val root = f.session.workspace.parentFile.parentFile
+        val documentsDir = root.resolve("documents")
+        val originalFile = f.session.workspace.resolve("host-original.json")
+        val pendingFile = f.session.workspace.resolve("shop-pending.json")
+        val originalBefore = originalFile.readBytes()
+        val pendingBefore = pendingFile.readBytes()
+        val documentsBefore = snapshotDirectory(documentsDir)
+
+        val connection = ManagedEditorConnection(f.profile,
+            lookupBackup = ManagedLookupBackup(originalFile, documentsDir), lookupClient = { f.peer })
+        val service = connection.open()
+        startFx()
+        var stage: Stage? = null
+        var controller: io.github.sushiericworkspace.sushiericservermanager.feature.modconfig.ModConfigController? = null
+        try {
+            val loaded = onFx {
+                val loader = FXMLLoader(javaClass.getResource(AppScreen.MOD_CONFIG.fxml!!))
+                val rootNode = loader.load<Parent>()
+                val ctrl = loader.getController<io.github.sushiericworkspace.sushiericservermanager.feature.modconfig.ModConfigController>()
+                val s = Stage().apply { scene = Scene(rootNode, 800.0, 600.0); show() }
+                stage = s
+                controller = ctrl
+                ctrl.initData(service)
+                s to ctrl
+            }
+            val (_, ctrl) = loaded
+            val contentField = ctrl.javaClass.getDeclaredField("contentArea").apply { isAccessible = true }
+            awaitCondition { onFx { ctrl.canClose && (contentField.get(ctrl) as javafx.scene.control.TextArea).isEditable } }
+            val closed = CompletableFuture<Boolean>()
+            onFx { ctrl.prepareClose { closed.complete(it) } }
+            assertTrue(closed.get(15, TimeUnit.SECONDS), "照合中のMod設定prepareCloseが失敗しました")
+        } finally {
+            controller?.let { ctrl -> onFx { ctrl.dispose() } }
+            stage?.let { s -> onFx { s.close() } }
+            service.closeIo()
+            connection.close()
+        }
+        assertContentEquals(originalBefore, originalFile.readBytes())
+        assertContentEquals(pendingBefore, pendingFile.readBytes())
+        assertDirectoryUnchanged(documentsBefore, documentsDir, "Mod設定prepareClose後のautosave/documents")
+    }
+
+    @Test fun `localServiceに保存済み文書がある状態で照合してもbackupの親ディレクトリが変わらない`() = withFixture { f ->
+        f.pending("closed")
+        val localBody = f.service.localService.shops.encodeDocument(f.service.localService.shops.createDefault("fixture.local_apple"))
+        assertIs<StoreResult.Success<LocalDocumentRecord>>(f.service.localService.shops.updateLocalDocument("fixture.local_apple") {
+            it.copy(editing = localBody, saved = localBody, original = localBody)
+        })
+        f.service.closeIo()
+        f.active = false
+        val root = f.session.workspace.parentFile.parentFile
+        val backupParent = root.resolve("isolated-backup-parent").apply { mkdirs() }
+        val documentsDir = backupParent.resolve("documents")
+        root.resolve("documents").copyRecursively(documentsDir)
+        val originalFile = f.session.workspace.resolve("host-original.json")
+        val pendingFile = f.session.workspace.resolve("shop-pending.json")
+        val lockFile = f.session.workspace.resolve("shop-pending.json.lock")
+        lockFile.delete()
+        val originalBefore = originalFile.readBytes()
+        val pendingBefore = pendingFile.readBytes()
+        val parentBefore = snapshotDirectory(backupParent)
+
+        val connection = ManagedEditorConnection(f.profile,
+            lookupBackup = ManagedLookupBackup(originalFile, documentsDir), lookupClient = { f.peer })
+        val service = connection.open()
+        try {
+            // localService の保存済み文書を復号しても backup.documents.parentFile へ document-codec を作らないこと
+            val observed = assertIs<StoreResult.Success<Pair<MutableShopProductData, LocalDocumentRecord>>>(
+                service.localService.shops.observeStore("fixture.local_apple")).value
+            assertEquals("fixture.local_apple", observed.first.id)
+            // 送信予約の保存・削除と 0 引数 reconcile() が照合専用では拒否されること
+            assertIs<StoreResult.Failure>(UploadPlanService(service).save(UploadPlan(service.documentSource as EditorDocumentSource.Server)))
+            assertFailsWith<IllegalStateException> { requireNotNull(service.sourceStore.shopProducts).reconcile() }
+        } finally {
+            service.closeIo()
+            connection.close()
+        }
+        assertContentEquals(originalBefore, originalFile.readBytes())
+        assertContentEquals(pendingBefore, pendingFile.readBytes())
+        assertFalse(lockFile.exists(), "0引数reconcile拒否時に.lockを作成しない")
+        assertDirectoryUnchanged(parentBefore, backupParent, "localService復号後のbackup.documents.parentFile")
+    }
+
     @Test fun `Pが別TOKENを拒否しcheckの別bindingも公開しない`() = withFixture { f ->
         f.pending("closed")
         val file = f.session.workspace.resolve("host-original.json")

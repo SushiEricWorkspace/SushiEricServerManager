@@ -18,10 +18,13 @@ internal class UploadPlanService(private val target: EditorDataService) {
         target.documentSource as? EditorDocumentSource.Server ?: error("送信予約には接続先が必要です。"))
 
     fun read(): StoreResult<UploadPlan> = repository.read()
-    fun save(plan: UploadPlan): StoreResult<UploadPlan> = repository.save(plan)
+    fun save(plan: UploadPlan): StoreResult<UploadPlan> =
+        if (target.isLookupOnly) StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED, detail = "照合専用接続では送信予約を変更できません。"))
+        else repository.save(plan)
 
     fun remove(plan: UploadPlan, id: String): StoreResult<UploadPlan> =
-        if (plan.groups.first { it.id == id }.operationId == null) repository.save(plan.remove(id))
+        if (target.isLookupOnly) StoreResult.Failure(StoreError(StoreErrorCode.PERMISSION_DENIED, detail = "照合専用接続では送信予約を変更できません。"))
+        else if (plan.groups.first { it.id == id }.operationId == null) repository.save(plan.remove(id))
         else repository.removeResolved(plan, id, target.documents)
 
     fun createGroup(roots: List<UploadPlanRoot>, destination: String): StoreResult<UploadPlanGroup> = result {

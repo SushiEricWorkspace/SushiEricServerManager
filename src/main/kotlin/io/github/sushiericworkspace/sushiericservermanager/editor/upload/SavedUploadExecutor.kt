@@ -24,6 +24,7 @@ internal class SavedUploadExecutor(
         cancelled: () -> Boolean = { false },
         onProgress: (SavedUploadOperation) -> Unit = {}
     ): StoreResult<SavedUploadOperation> {
+        if (target.isLookupOnly) return failure(StoreErrorCode.PERMISSION_DENIED)
         if (!target.isRemote || !target.sourceStore.isAvailable) return failure(StoreErrorCode.STORE_UNAVAILABLE)
         if (!target.sourceStore.isWritable) return failure(StoreErrorCode.PERMISSION_DENIED)
         if (operation.target != target.documentSource || operation.inputs.any { it.key.source != origin.documentSource })
@@ -131,6 +132,7 @@ internal class SavedUploadExecutor(
             is StoreResult.Success -> loaded.value
             is StoreResult.Failure -> return loaded
         }
+        if (target.isLookupOnly) return readbackLookupOnly(saved)
         val owner = UUID.randomUUID().toString()
         val reserved = target.documents.reserve(owner, saved.targetRevisions.associate { it.key to it.revision })
         if (reserved is StoreResult.Failure) return reserved
@@ -139,24 +141,11 @@ internal class SavedUploadExecutor(
                 is StoreResult.Success -> loaded.value
                 is StoreResult.Failure -> return loaded
             }
-            val originals = saved.steps.filter { it.state in setOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN) && it.productRequest != null }
-            originals.forEach { step -> target.sourceStore.prepareProductReconcile(requireNotNull(step.productRequest), step.productBinding) }
-            if (!target.sourceStore.isAvailable && originals.none { step ->
-                target.sourceStore.canReconcileProduct(requireNotNull(step.productRequest), step.productBinding)
-            }) return failure(StoreErrorCode.STORE_UNAVAILABLE)
+            prepareReadback(saved)?.let { return it }
             for (index in current.steps.indices) {
-                val step = current.steps[index]
-                if (step.state !in setOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN)) continue
-                if (!target.sourceStore.isAvailable && (step.productRequest == null ||
-                    !target.sourceStore.canReconcileProduct(step.productRequest, step.productBinding))) continue
-                val reconciled = step.productRequest?.let { request ->
-                    target.sourceStore.shopProducts?.upload(request, reconcile = true, binding = step.productBinding)
-                }
-                val result = if (if (step.productRequest != null) reconciled is StoreResult.Success && (confirmedOriginal(step) || productReadable(step)) else matchesAfter(step))
-                    confirm(current, index, owner)
-                else if (reconciled is StoreResult.Failure && reconciled.error.code == StoreErrorCode.CONFLICT)
-                    update(current, index, SavedUploadState.FAILED, owner, reconciled.error.detail)
-                else update(current, index, SavedUploadState.UNKNOWN, owner, "読戻しで一致を確認できません。自動再送しません。")
+                val evaluated = evaluateReadbackStep(current.steps[index]) ?: continue
+                val result = if (evaluated.first == SavedUploadState.CONFIRMED) confirm(current, index, owner)
+                    else update(current, index, evaluated.first, owner, evaluated.second)
                 current = when (result) {
                     is StoreResult.Success -> result.value
                     is StoreResult.Failure -> return result
@@ -166,6 +155,41 @@ internal class SavedUploadExecutor(
         } catch (error: Exception) {
             return StoreResult.Failure(StoreError(StoreErrorCode.IO_ERROR, detail = error.message, cause = error))
         } finally { target.documents.release(owner) }
+    }
+
+    private fun readbackLookupOnly(saved: SavedUploadOperation): StoreResult<SavedUploadOperation> {
+        return try {
+            prepareReadback(saved)?.let { return it }
+            val steps = saved.steps.map { step ->
+                val evaluated = evaluateReadbackStep(step) ?: return@map step
+                step.copy(state = evaluated.first, detail = evaluated.second)
+            }
+            StoreResult.Success(saved.copy(steps = steps))
+        } catch (error: Exception) {
+            StoreResult.Failure(StoreError(StoreErrorCode.IO_ERROR, detail = error.message, cause = error))
+        }
+    }
+
+    private fun prepareReadback(saved: SavedUploadOperation): StoreResult.Failure? {
+        val originals = saved.steps.filter { it.state in setOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN) && it.productRequest != null }
+        originals.forEach { step -> target.sourceStore.prepareProductReconcile(requireNotNull(step.productRequest), step.productBinding) }
+        return if (!target.sourceStore.isAvailable && originals.none { step ->
+            target.sourceStore.canReconcileProduct(requireNotNull(step.productRequest), step.productBinding)
+        }) failure(StoreErrorCode.STORE_UNAVAILABLE) else null
+    }
+
+    private fun evaluateReadbackStep(step: SavedUploadStep): Pair<SavedUploadState, String?>? {
+        if (step.state !in setOf(SavedUploadState.WRITING, SavedUploadState.UNKNOWN)) return null
+        if (!target.sourceStore.isAvailable && (step.productRequest == null ||
+            !target.sourceStore.canReconcileProduct(step.productRequest, step.productBinding))) return null
+        val reconciled = step.productRequest?.let { request ->
+            target.sourceStore.shopProducts?.upload(request, reconcile = true, binding = step.productBinding)
+        }
+        return if (if (step.productRequest != null) reconciled is StoreResult.Success && (confirmedOriginal(step) || productReadable(step)) else matchesAfter(step))
+            SavedUploadState.CONFIRMED to null
+        else if (reconciled is StoreResult.Failure && reconciled.error.code == StoreErrorCode.CONFLICT)
+            SavedUploadState.FAILED to reconciled.error.detail
+        else SavedUploadState.UNKNOWN to "読戻しで一致を確認できません。自動再送しません。"
     }
 
     private fun existingOperation(operation: SavedUploadOperation): StoreResult<SavedUploadOperation> =

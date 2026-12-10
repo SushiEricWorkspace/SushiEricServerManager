@@ -43,6 +43,8 @@ interface EditorDataStore {
     val isConnected: Boolean get() = isAvailable
     /** 接続と互換性の既存書込制限です。サーバーの比較書込能力は表しません。 */
     val isWritable: Boolean get() = isAvailable
+    /** 選択した元記録とバックアップを書き換えずに照合結果だけを確認する接続です。 */
+    val isLookupOnly: Boolean get() = false
 
     fun <T : ManagedData<T, *>> list(
         descriptor: EditorDataDescriptor<T>
