@@ -115,6 +115,8 @@ internal class WorkspaceView(
 
     internal fun refreshDocuments() { uploadPanels?.refreshDocuments() }
 
+    internal fun refreshUploadState() { uploadPanels?.refreshServerSyncState() }
+
     internal val uploadRunning: Boolean get() = uploadPanels?.operationRunning == true
 
     internal fun openDocumentFeature(feature: WorkspaceFeature) { if (!focus(feature)) openFeature(feature) }
