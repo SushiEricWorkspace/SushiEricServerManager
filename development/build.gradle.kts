@@ -30,6 +30,7 @@ application {
 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
+    maxHeapSize = "1536m"
     val config = layout.buildDirectory.dir("test-config/$name").get().asFile
     systemProperty("sushieric.test.configRoot", config.absolutePath)
     environment("LOCALAPPDATA", config.resolve("localappdata").absolutePath)
