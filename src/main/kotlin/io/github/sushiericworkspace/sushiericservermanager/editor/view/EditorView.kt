@@ -40,6 +40,7 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreErr
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.StoreResult
 import io.github.sushiericworkspace.sushiericservermanager.editor.validation.ValidationRepairRegistry
 import io.github.sushiericworkspace.sushiericservermanager.editor.validation.ValidationRepairResult
+import io.github.sushiericworkspace.sushiericservermanager.ui.AppTooltip
 import io.github.sushiericworkspace.sushiericservermanager.ui.dialog.CustomDialog
 import io.github.sushiericworkspace.sushiericservermanager.ui.dialog.ErrorType
 import io.github.sushiericworkspace.sushiericservermanager.ui.dialog.MergeConflictDialog
@@ -78,9 +79,11 @@ import javafx.scene.control.MenuButton
 import javafx.scene.control.MenuItem
 import javafx.scene.control.SeparatorMenuItem
 import javafx.scene.control.TextInputControl
+import javafx.scene.control.Tooltip
 import javafx.scene.input.KeyEvent
 import javafx.scene.input.MouseEvent
 import javafx.scene.layout.HBox
+import javafx.scene.layout.StackPane
 import javafx.scene.layout.VBox
 import javafx.scene.paint.Color
 import javafx.util.Duration
@@ -125,7 +128,8 @@ abstract class EditorView<T : ManagedData<T, *>>(
         var selected: String? = null,
         var tabs: IdTabsState = IdTabsState(),
         var tabsRestored: Boolean = false,
-        var remoteIds: Set<String> = emptySet()
+        var remoteIds: Set<String> = emptySet(),
+        var categoryManifestKnown: Boolean = false
     )
     private val sourceStates = mutableMapOf<EditorDocumentSource, SourceState<T>>()
     private val sourceState get() = sourceStates.getOrPut(this.dataService.documentSource) {
@@ -133,11 +137,26 @@ abstract class EditorView<T : ManagedData<T, *>>(
     }
     private data class ExternalDocument(val key: EditorDocumentKey, val ready: (Boolean) -> Unit)
     private var externalDocument: ExternalDocument? = null
+    private var pendingRemoteSyncAll = false
+
+    /** 右ペイン等から接続先作業コピーへの切替と全取得を要求します。 */
+    internal fun requestRemoteSynchronizeAll() {
+        if (!connectedService.isRemote || closed || closing || pendingRemoteSyncAll || dataService.activeSaves > 0 || saveRunning || main.operationRunning || syncBusy || repairBusy || importBusy || switchingSource || externalDocument != null) return
+        if (dataService !== connectedService) {
+            pendingRemoteSyncAll = true
+            if (!main.loadingRunning && !restoringBackup && !switchSource(connectedService)) pendingRemoteSyncAll = false
+        } else if (restoringBackup || main.loadingRunning) {
+            pendingRemoteSyncAll = true
+        } else {
+            onSynchronizeAll()
+        }
+    }
 
     /** 左右一覧から同じViewの保存元別編集状態へ移動します。読み込み成功後にだけ通知します。 */
     internal fun openDocument(key: EditorDocumentKey, ready: (Boolean) -> Unit = {}) {
         if (closed || closing || saveRunning || main.operationRunning || syncBusy || repairBusy || importBusy || switchingSource || externalDocument != null) { ready(false); return }
         if (key.source != EditorDocumentSource.Local && key.source != connectedService.documentSource) { ready(false); return }
+        pendingRemoteSyncAll = false
         externalDocument = ExternalDocument(key, ready)
         val next = if (key.source == connectedService.documentSource) connectedService else connectedService.localService
         if (next !== dataService) {
@@ -156,8 +175,17 @@ abstract class EditorView<T : ManagedData<T, *>>(
         return state.editing.keys.filterTo(mutableSetOf()) { it !in state.removed && state.pending[it] !is PendingStoreOperation.Delete }
     }
 
+    internal fun hasPendingStoreOperations(source: EditorDocumentSource, category: String): Boolean {
+        if (category != dataAccess.dataType.categoryDirName) return false
+        return sourceStates[source]?.pending?.isNotEmpty() == true
+    }
+
     private fun refreshWorkspaceDocuments() {
         WorkspaceManager.current?.takeIf { it.feature(main.shortcutRoot) != null }?.refreshDocuments()
+    }
+
+    private fun refreshWorkspaceUploadState() {
+        WorkspaceManager.current?.takeIf { it.feature(main.shortcutRoot) != null }?.refreshUploadState()
     }
 
     private var switchingSource = false
@@ -365,12 +393,22 @@ abstract class EditorView<T : ManagedData<T, *>>(
     private var repairAllErrorsMenuItem: MenuItem? = null
     private var uploadMenuItem: MenuItem? = null
     private var savedUploadMenuItem: MenuItem? = null
+    private var saveButton: Button? = null
+    private var saveButtonBox: StackPane? = null
+    private var syncAllButton: Button? = null
+    private var syncAllButtonBox: StackPane? = null
+    private var savedUploadButton: Button? = null
+    private var savedUploadButtonBox: StackPane? = null
     private var uploadAction: SavedUploadAction? = null
+    private val requiresDirectoryManifest: Boolean get() = dataAccess.descriptor.readProduct != null
     private val uploadDocumentsListener = SetChangeListener<EditorDocumentKey> { refreshUploadUi() }
     private val uploadResultListener = ChangeListener<SavedUploadPublication> { _, _, publication ->
         if (publication != null) acceptUploadPublication(publication)
     }
     private val categoryUploading: Boolean get() = connectedService.uploadingDocuments.any {
+        it.category == dataAccess.dataType.categoryDirName
+    }
+    private val categoryUnresolved: Boolean get() = connectedService.unresolvedUploadDocuments.any {
         it.category == dataAccess.dataType.categoryDirName
     }
     protected fun isUploadFrozen(id: String): Boolean = documentKey(id).let {
@@ -387,8 +425,11 @@ abstract class EditorView<T : ManagedData<T, *>>(
     }
 
     private fun acceptUploadPublication(publication: SavedUploadPublication) {
+        val category = dataAccess.dataType.categoryDirName
+        sourceStates[publication.snapshot.source]?.categoryManifestKnown = !requiresDirectoryManifest ||
+            (publication.snapshot.directoryManifests[category] != null && publication.snapshot.directoryBaselines[category] != null)
         val final = publication.operation.targetRevisions.associate { it.key to it.revision }
-        publication.snapshot.documents.filter { it.key.category == dataAccess.dataType.categoryDirName }.forEach { record ->
+        publication.snapshot.documents.filter { it.key.category == category }.forEach { record ->
             val version = documentVersions[record.key] ?: return@forEach
             if (version.revision != publication.observed[record.key] || record.revision != final[record.key]) return@forEach
             val input = publication.operation.inputs.firstOrNull { it.key == record.key }
@@ -462,6 +503,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
     private fun switchSource(next: EditorDataService): Boolean {
         if (next === dataService) return true
         if (sourceSwitchBusy || main.shortcutRoot.scene?.let(ShortcutManager::isComposing) == true) return false
+        if (next !== connectedService) pendingRemoteSyncAll = false
         commitPendingTextEdit()
         switchingSource = true
         val previous = dataService
@@ -473,6 +515,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
             switchingSource = false
             main.finishOperation()
             if (!success) {
+                pendingRemoteSyncAll = false
                 externalDocument?.also { externalDocument = null; it.ready(false) }
                 return@requestBackup
             }
@@ -505,6 +548,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
             importBusy = false
             importApplying = false
             main.finishOperation()
+            refreshActionMenuState()
         }
         dataService.submitIo { dataAccess.legacyBackupCandidates() }.whenComplete { candidates, error ->
             Platform.runLater {
@@ -598,6 +642,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
             }
             sourceState.saved.clear()
             sourceState.saved.putAll(restored.saved)
+            sourceState.categoryManifestKnown = restored.categoryManifestKnown
             injectAutoSaveCaches(restored.editing, restored.original, restored.operations)
             setupSidebar(main.sidebarContainer)
         }
@@ -613,7 +658,8 @@ abstract class EditorView<T : ManagedData<T, *>>(
         val original: Map<String, D>,
         val operations: List<PendingStoreOperation>,
         val documents: List<LocalDocumentRecord> = emptyList(),
-        val saved: Map<String, D> = emptyMap()
+        val saved: Map<String, D> = emptyMap(),
+        val categoryManifestKnown: Boolean = false
     )
 
     private fun readAutoSaveCaches(): RestoredData<T> {
@@ -621,10 +667,12 @@ abstract class EditorView<T : ManagedData<T, *>>(
             is StoreResult.Success -> Unit
             is StoreResult.Failure -> error("ローカル文書の準備に失敗しました: " + initialized.error.code)
         }
-        val records = when (val loaded = dataAccess.localDocuments()) {
-            is StoreResult.Success -> loaded.value.filter { it.movedTo == null && !(it.savedDeleted && it.deleted) }
+        val category = dataAccess.dataType.categoryDirName
+        val snapshot = when (val loaded = dataService.documents.read()) {
+            is StoreResult.Success -> loaded.value
             is StoreResult.Failure -> error("ローカル文書の復元に失敗しました: " + loaded.error.code)
         }
+        val records = snapshot.documents.filter { it.key.category == category && it.movedTo == null && !(it.savedDeleted && it.deleted) }
         val movedSources = records.mapNotNull { record ->
             record.pending?.takeIf { it.kind == PendingStoreOperationKind.RENAME && it != record.savedPending }?.sourceId
         }.toSet()
@@ -641,7 +689,9 @@ abstract class EditorView<T : ManagedData<T, *>>(
         val saved = records.mapNotNull { record ->
             record.saved?.let { record.key.id to dataAccess.decodeDocument(record.key.id, it) }
         }.toMap()
-        return RestoredData(editing, original, operations, records, saved)
+        val manifestKnown = !requiresDirectoryManifest ||
+            (snapshot.directoryManifests[category] != null && snapshot.directoryBaselines[category] != null)
+        return RestoredData(editing, original, operations, records, saved, manifestKnown)
     }
 
     /** 一覧とディレクトリを背景で取得します。保存後は既に取得した一覧をそのまま渡します。 */
@@ -704,6 +754,15 @@ abstract class EditorView<T : ManagedData<T, *>>(
                 requested.ready(false)
             }
         }
+        if (pendingRemoteSyncAll) Platform.runLater {
+            if (!pendingRemoteSyncAll || restoringBackup || switchingSource || main.loadingRunning || closed || closing) return@runLater
+            if (dataService !== connectedService) {
+                if (!switchSource(connectedService)) pendingRemoteSyncAll = false
+            } else {
+                pendingRemoteSyncAll = false
+                onSynchronizeAll()
+            }
+        }
         if (dataService.activeSaves > 0) {
             main.actionButtonContainer.isDisable = true
             main.sidebarContainer.isDisable = true
@@ -711,6 +770,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
     }
 
     private fun showReadFailure(target: String, error: StoreError) {
+        pendingRemoteSyncAll = false
         externalDocument?.also { externalDocument = null; it.ready(false) }
         finishLoading()
         logger.error("{}の取得に失敗しました: {}", target, error, error.cause)
@@ -988,7 +1048,26 @@ abstract class EditorView<T : ManagedData<T, *>>(
                 repairAllErrorsMenuItem
             )
         }
-        container.children.setAll(fileMenu, editMenu, sourceMenu)
+        syncAllButton = Button(EditorShortcut.SYNC_ALL.displayName).apply {
+            id = "editor-action-sync-all"
+            isFocusTraversable = false
+            setOnAction { onSynchronizeAll() }
+        }
+        syncAllButtonBox = StackPane(syncAllButton)
+        saveButton = Button(EditorShortcut.SAVE.displayName).apply {
+            id = "editor-action-save"
+            isFocusTraversable = false
+            setOnAction { onSave() }
+        }
+        saveButtonBox = StackPane(saveButton)
+        savedUploadButton = Button(EditorShortcut.UPLOAD.displayName).apply {
+            id = "editor-action-upload"
+            isFocusTraversable = false
+            setOnAction { onUploadSaved() }
+        }
+        savedUploadButtonBox = StackPane(savedUploadButton)
+        container.spacing = 6.0
+        container.children.setAll(fileMenu, editMenu, sourceMenu, syncAllButtonBox, saveButtonBox, savedUploadButtonBox)
         main.refreshEditorMenus(this)
         refreshActionMenuState()
     }
@@ -1131,13 +1210,12 @@ abstract class EditorView<T : ManagedData<T, *>>(
     fun onSynchronizeSelected() {
         if (storeOperationBlocked || saveRunning || main.loadingRunning || syncBusy || repairBusy || closing || closed) return
         val id = currentSelectedDataId ?: return
-        if (!dataService.isRemote || hasPendingStoreOperation(id)) return
+        if (!dataService.isRemote || !dataService.sourceStore.isAvailable || hasPendingStoreOperation(id)) return
         synchronizeSelected()
     }
 
     fun onSynchronizeAll() {
-        if (storeOperationBlocked || saveRunning || main.loadingRunning || syncBusy || repairBusy || closing || closed) return
-        if (!dataService.isRemote || pendingStoreOperations.isNotEmpty()) return
+        if (syncAllDisabledReason() != null) return
         synchronizeAll()
     }
 
@@ -1803,6 +1881,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
         main.mainContentContainer.requestFocus()
         commitPendingTextEdit()
         closing = true
+        pendingRemoteSyncAll = false
         externalDocument?.also { externalDocument = null; it.ready(false) }
         importGeneration++
         importBusy = false
@@ -1873,6 +1952,13 @@ abstract class EditorView<T : ManagedData<T, *>>(
         repairAllWarningsMenuItem = null
         repairErrorsMenuItem = null
         repairAllErrorsMenuItem = null
+        saveButton = null
+        saveButtonBox = null
+        syncAllButton = null
+        syncAllButtonBox = null
+        savedUploadButton = null
+        savedUploadButtonBox = null
+        pendingRemoteSyncAll = false
         syncBusy = false
 
         closed = true
@@ -1996,7 +2082,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
             ?: ids.firstOrNull().takeIf { saved == null }
         documentState = IdTabsState(retained, selected).let { if (selected == null) it else it.open(selected) }
         updateDocumentTabs()
-        if (selected == null) refreshDocumentStatus()
+        if (selected == null) refreshActionMenuState()
         return selected
     }
 
@@ -2007,9 +2093,13 @@ abstract class EditorView<T : ManagedData<T, *>>(
 
     private fun refreshDocumentStatus() {
         val id = currentSelectedDataId ?: run {
-            documentStatus.text = if (dataAccess.dataType.categoryDirName == "shops" && WorkspaceManager.current?.right != null) {
-                "商品行から編集対象を開いてください"
-            } else ""
+            documentStatus.text = when {
+                dataService.isRemote && requiresDirectoryManifest && !sourceState.categoryManifestKnown ->
+                    "反映基準が未取得です。「サーバーからすべて取得」で最新の商品一覧と反映基準を取得してください。"
+                dataAccess.dataType.categoryDirName == "shops" && WorkspaceManager.current?.right != null ->
+                    "商品行から編集対象を開いてください"
+                else -> ""
+            }
             return
         }
         val key = documentKey(id)
@@ -2028,15 +2118,18 @@ abstract class EditorView<T : ManagedData<T, *>>(
             record.unreflected == false -> "反映済み"
             else -> "このPCに保存済み・サーバー未反映"
         }
-        val next = when (state) {
-            "反映確認中" -> "反映と読戻しの完了を待ってください。編集・保存・再反映は停止中です。"
-            "結果不明" -> "「結果不明の要求を確認・照合…」で同じ要求を確認してください。再送はしません。"
-            "読込中" -> "ローカル作業コピーの読込完了を待ってください。"
-            "読込失敗" -> "ローカル作業コピーを読み込めませんでした。接続状態や一覧を確認して開き直してください。"
-            "未保存" -> if (dataService.isRemote) "「このPCに保存」で確定後、「サーバーへ反映…」で差分を確認してください。"
+        val baselineMissing = dataService.isRemote && !loading && !failed &&
+            (record?.baselineKnown != true || (requiresDirectoryManifest && !sourceState.categoryManifestKnown))
+        val next = when {
+            state == "反映確認中" -> "反映と読戻しの完了を待ってください。編集・保存・再反映は停止中です。"
+            state == "結果不明" -> "「結果不明の要求を確認・照合…」で同じ要求を確認してください。再送はしません。"
+            state == "読込中" -> "ローカル作業コピーの読込完了を待ってください。"
+            state == "読込失敗" -> "ローカル作業コピーを読み込めませんでした。接続状態や一覧を確認して開き直してください。"
+            baselineMissing -> "反映基準が未取得です。「サーバーからすべて取得」で反映基準を取得してください。"
+            state == "未保存" -> if (dataService.isRemote) "「このPCに保存」で確定後、「サーバーへ反映…」で差分を確認してください。"
                 else "「このPCに保存」で独立データの変更を確定してください。"
-            "このPCに保存済み・サーバー未反映" -> "「サーバーへ反映…」で保存済み世代・宛先・差分を確認してください。予約は不要です。"
-            "反映済み" -> "「サーバーから取得」で最新の値を取得できます。"
+            state == "このPCに保存済み・サーバー未反映" -> "「サーバーへ反映…」で保存済み世代・宛先・差分を確認してください。予約は不要です。"
+            state == "反映済み" -> "「サーバーから取得」で最新の値を取得できます。"
             else -> "別の宛先へのコピーには送信予約を使います。"
         }
         fun value(text: String?): String = if (key.category == "shops") formatShopPriceSummary(text) else if (text != null) "データあり" else "なし"
@@ -2187,6 +2280,51 @@ abstract class EditorView<T : ManagedData<T, *>>(
      */
     protected open fun focusValidationError(error: SushiEricValidationError): Boolean = false
 
+    private fun saveDisabledReason(selectedId: String? = currentSelectedDataId): String? = when {
+        storeOperationBlocked || saveRunning || syncBusy -> "処理の完了を待っています"
+        selectedId == null -> "編集対象が選択されていません"
+        documentKey(selectedId) in connectedService.uploadingDocuments -> "反映確認中のため保存できません"
+        documentKey(selectedId) in connectedService.unresolvedUploadDocuments -> "結果不明の要求を確認・照合するまで保存できません"
+        !hasUnsavedChanges(selectedId) -> "未保存の変更がありません"
+        else -> null
+    }
+
+    private fun savedUploadDisabledReason(selectedId: String? = currentSelectedDataId): String? = when {
+        !connectedService.isRemote -> "オフラインモードではサーバーへ反映できません"
+        storeOperationBlocked || saveRunning || syncBusy -> "処理の完了を待っています"
+        uploadAction?.busy == true -> "サーバー反映を実行中です"
+        selectedId == null -> "編集対象が選択されていません"
+        documentKey(selectedId) in connectedService.uploadingDocuments -> "反映確認中のため再反映できません"
+        documentKey(selectedId) in connectedService.unresolvedUploadDocuments -> "結果不明の要求を確認・照合するまで再反映できません"
+        !connectedService.sourceStore.isAvailable -> "接続先が照合専用または結果不明の保全状態のため、新規の反映はできません"
+        else -> null
+    }
+
+    private fun syncAllDisabledReason(): String? = when {
+        !dataService.isRemote -> "接続先から取得した作業コピーでのみ利用できます"
+        storeOperationBlocked || saveRunning || uploadAction?.busy == true -> "処理の完了を待っています"
+        syncBusy -> "サーバーから取得を実行中です"
+        categoryUploading -> "反映確認中の対象があるため取得できません"
+        categoryUnresolved -> "結果不明の要求があるため取得できません。「結果不明の要求を確認・照合…」で確認してください"
+        !dataService.sourceStore.isAvailable -> "接続先が照合専用または結果不明の保全状態のため、新規の取得はできません"
+        pendingStoreOperations.isNotEmpty() -> "保留中の構造操作があるため一括取得できません"
+        else -> null
+    }
+
+    private fun updateActionTooltip(wrapper: StackPane?, reason: String?) {
+        if (wrapper == null) return
+        val previous = wrapper.properties["action-tooltip"] as? Tooltip
+        if (previous?.text == reason) return
+        if (previous != null) Tooltip.uninstall(wrapper, previous)
+        if (reason == null) {
+            wrapper.properties.remove("action-tooltip")
+        } else {
+            val tip = AppTooltip.create(reason)
+            Tooltip.install(wrapper, tip)
+            wrapper.properties["action-tooltip"] = tip
+        }
+    }
+
     internal fun refreshActionMenuState() {
         refreshDocumentStatus()
         val selectedId = currentSelectedDataId
@@ -2197,9 +2335,26 @@ abstract class EditorView<T : ManagedData<T, *>>(
         val allErrors = editingDataMap.filterKeys { !isUploadFrozen(it) }.values.flatMap(::validationErrors)
         val frozen = selectedId?.let(::isUploadFrozen) == true
 
-        saveMenuItem?.isDisable = frozen || selectedId == null || !hasUnsavedChanges(selectedId)
+        val saveReason = saveDisabledReason(selectedId)
+        val uploadReason = savedUploadDisabledReason(selectedId)
+        val syncAllReason = syncAllDisabledReason()
+        val showRemoteActions = dataService.isRemote
+
+        saveMenuItem?.isDisable = saveReason != null
+        saveButton?.isDisable = saveReason != null
+        updateActionTooltip(saveButtonBox, saveReason)
         saveAllMenuItem?.isDisable = editingDataMap.keys.none { hasUnsavedChanges(it) && !isUploadFrozen(it) }
-        savedUploadMenuItem?.isDisable = frozen || selectedId == null || !connectedService.isRemote || uploadAction?.busy == true
+        savedUploadMenuItem?.isDisable = uploadReason != null
+        savedUploadButtonBox?.apply {
+            isVisible = showRemoteActions
+            isManaged = showRemoteActions
+        }
+        savedUploadButton?.apply {
+            isVisible = showRemoteActions
+            isManaged = showRemoteActions
+            isDisable = uploadReason != null
+        }
+        updateActionTooltip(savedUploadButtonBox, if (showRemoteActions) uploadReason else null)
         val textInput = main.shortcutRoot.scene?.focusOwner as? TextInputControl
         undoMenuItem?.isDisable = frozen || if (textInput != null) !textInput.isUndoable else selectedId == null || !(editHistory.canUndo(documentKey(selectedId)) || hasLocalHistory(selectedId, false))
         redoMenuItem?.isDisable = frozen || if (textInput != null) !textInput.isRedoable else selectedId == null || !(editHistory.canRedo(documentKey(selectedId)) || hasLocalHistory(selectedId, true))
@@ -2208,9 +2363,20 @@ abstract class EditorView<T : ManagedData<T, *>>(
         repairAllWarningsMenuItem?.isDisable = allErrors.none { it.isWarning }
         repairAllErrorsMenuItem?.isDisable = allErrors.none { it.isError }
 
-        syncMenuItem?.isDisable = frozen || !dataService.isRemote || syncBusy || selectedId == null ||
-            selectedId?.let(::hasPendingStoreOperation) == true
-        syncAllMenuItem?.isDisable = !dataService.isRemote || editingDataMap.keys.any(::isUploadFrozen) || syncBusy || pendingStoreOperations.isNotEmpty()
+        syncMenuItem?.isDisable = frozen || !dataService.isRemote || !dataService.sourceStore.isAvailable || syncBusy || selectedId == null ||
+            hasPendingStoreOperation(selectedId)
+        syncAllMenuItem?.isDisable = syncAllReason != null
+        syncAllButtonBox?.apply {
+            isVisible = showRemoteActions
+            isManaged = showRemoteActions
+        }
+        syncAllButton?.apply {
+            isVisible = showRemoteActions
+            isManaged = showRemoteActions
+            isDisable = syncAllReason != null
+        }
+        updateActionTooltip(syncAllButtonBox, if (showRemoteActions) syncAllReason else null)
+        refreshWorkspaceUploadState()
     }
 
     private fun repairWarnings(ids: Collection<String>, confirmBatch: Boolean) {
@@ -2231,6 +2397,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
             main.finishOperation()
             main.actionButtonContainer.isDisable = storeOperationBlocked
             main.sidebarContainer.isDisable = storeOperationBlocked
+            refreshActionMenuState()
         }
         fun fail(error: Throwable) {
             finish()
@@ -2743,11 +2910,15 @@ abstract class EditorView<T : ManagedData<T, *>>(
                     }
                     mergeConflicts.remove(id)
                 }
-                if (selectedId == null) remoteDataIds = snapshot.data.keys
+                if (selectedId == null) {
+                    remoteDataIds = snapshot.data.keys
+                    sourceState.categoryManifestKnown = true
+                }
                 else if (selectedId in snapshot.data) remoteDataIds = remoteDataIds + selectedId
                 else remoteDataIds = remoteDataIds - selectedId
                 setupSidebar(main.sidebarContainer, currentSelectedDataId?.takeIf { it in editingDataMap })
                 currentSelectedDataId?.let { id -> editingDataMap[id]?.let(::setupMainContent) }
+                refreshWorkspaceDocuments()
                 finishSync("取得基準を更新しました。ローカル保存とアップロードは別操作です。", Color.GREENYELLOW)
             }
         }

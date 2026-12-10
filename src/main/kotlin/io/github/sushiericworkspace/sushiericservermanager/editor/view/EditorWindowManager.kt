@@ -48,13 +48,7 @@ object EditorWindowManager {
     /** 機能の起動後、同じViewへ保存元を含む文書を渡します。 */
     internal fun openDocument(key: EditorDocumentKey,
         save: Boolean = false, rename: Boolean = false, completed: (Boolean) -> Unit = {}) {
-        val feature = when (key.category) {
-            "items" -> WorkspaceFeature.ITEM_EDITOR
-            "ores" -> WorkspaceFeature.ORE_EDITOR
-            "shops" -> WorkspaceFeature.SHOP_EDITOR
-            "recipes" -> WorkspaceFeature.RECIPE_EDITOR
-            else -> { completed(false); return }
-        }
+        val feature = featureForCategory(key.category) ?: run { completed(false); return }
         val workspace = WorkspaceManager.requireWorkspace()
         if (workspace.scene?.let(ShortcutManager::isComposing) == true) { completed(false); return }
         workspace.openDocumentFeature(feature)
@@ -67,8 +61,28 @@ object EditorWindowManager {
         }
     }
 
+    /** 対象種別のエディターを開いて接続先作業コピーに対する全取得を起動します。 */
+    internal fun synchronizeAll(category: String) {
+        val feature = featureForCategory(category) ?: return
+        val workspace = WorkspaceManager.requireWorkspace()
+        if (workspace.scene?.let(ShortcutManager::isComposing) == true) return
+        workspace.openDocumentFeature(feature)
+        activeEditors[feature]?.requestRemoteSynchronizeAll()
+    }
+
+    private fun featureForCategory(category: String): WorkspaceFeature? = when (category) {
+        "items" -> WorkspaceFeature.ITEM_EDITOR
+        "ores" -> WorkspaceFeature.ORE_EDITOR
+        "shops" -> WorkspaceFeature.SHOP_EDITOR
+        "recipes" -> WorkspaceFeature.RECIPE_EDITOR
+        else -> null
+    }
+
     internal fun openDocumentIds(source: EditorDocumentSource, category: String): Set<String> =
         activeEditors.values.flatMapTo(mutableSetOf()) { it.openDocumentIds(source, category) }
+
+    internal fun hasPendingStoreOperations(source: EditorDocumentSource, category: String): Boolean =
+        activeEditors.values.any { it.hasPendingStoreOperations(source, category) }
 
     val hasRunningSave: Boolean
         get() = activeEditors.values.any { it.saveRunning }

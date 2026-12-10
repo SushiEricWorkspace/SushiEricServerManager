@@ -109,6 +109,255 @@ class UploadWorkspacePanelsTest {
         assertTrue(readPlan(f).groups.isEmpty())
     }
 
+    @Test fun `右ペインの常設ボタンから全取得すると案内が切り替わり画面内ボタンだけで保存と反映まで完了できる`() = fixture { f ->
+        fx {
+            val guide = assertNotNull(f.stage.scene.root.lookup("#upload-server-guide") as? Label)
+            assertEquals("編集を始める前に『サーバーからすべて取得』で最新の商品一覧と反映基準を取得してください", guide.text)
+            val syncButton = assertNotNull(f.stage.scene.root.lookup("#upload-sync-all-shops") as? Button)
+            assertFalse(syncButton.isDisabled)
+            syncButton.fire()
+        }
+        await {
+            fx {
+                (f.stage.scene.root.lookup("#upload-server-guide") as? Label)?.text == "開く・ID変更は商品行から"
+            }
+        }
+        idle(f)
+        val opened = CompletableFuture<Boolean>()
+        fx { EditorWindowManager.openDocument(f.service.shops.documentKey("fixture.apple")) { opened.complete(it) } }
+        assertTrue(opened.get(15, TimeUnit.SECONDS))
+        fx {
+            val syncBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-sync-all") as? Button)
+            val saveBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-save") as? Button)
+            val uploadBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-upload") as? Button)
+            assertTrue(syncBtn.isVisible && saveBtn.isVisible && uploadBtn.isVisible)
+            assertTrue(saveBtn.isDisabled)
+            assertNotNull(installedTooltip(saveBtn.parent)?.text?.takeIf { it.isNotBlank() })
+            edit(f.shop.field, "45")
+            assertFalse(saveBtn.isDisabled)
+            saveBtn.fire()
+        }
+        await {
+            fx {
+                val text = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+                !f.shop.sourceSwitchBusy && text.contains("このPCに保存済み・サーバー未反映") && text.contains("購入価格 45")
+            }
+        }
+        assertEquals(0, f.remote.writes)
+        open(f, f.service.documentSource, "one")
+        fx {
+            val saveBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-save") as? Button)
+            val uploadBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-upload") as? Button)
+            assertTrue(saveBtn.isVisible && uploadBtn.isVisible)
+            edit(f.view.field, "updated-by-button")
+            assertFalse(saveBtn.isDisabled)
+            saveBtn.fire()
+        }
+        await {
+            fx {
+                val text = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+                !f.view.sourceSwitchBusy && text.contains("このPCに保存済み・サーバー未反映")
+            }
+        }
+        assertEquals(0, f.remote.writes)
+        fx {
+            val uploadBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-upload") as? Button)
+            assertFalse(uploadBtn.isDisabled)
+            uploadBtn.fire()
+        }
+        await { f.remote.writes == 1 }; idle(f)
+        await { fx { !f.view.sourceSwitchBusy } }
+        fx {
+            assertTrue((f.main.idTabContainer.lookup("#editor-document-status") as Label).text.contains("｜反映済み"))
+        }
+        assertEquals("updated-by-button", assertIs<StoreResult.Success<MutableItemBaseData>>(f.remote.files.load(f.service.items.descriptor, "one")).value.display.displayName)
+    }
+
+    @Test fun `画面内主操作ボタンはメニュー項目と同じ活性凍結条件に従い独立データでは接続先ボタンを隠す`() = fixture { f ->
+        open(f, EditorDocumentSource.Local, "one")
+        fx {
+            val syncBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-sync-all") as? Button)
+            val saveBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-save") as? Button)
+            val uploadBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-upload") as? Button)
+            assertFalse(syncBtn.isVisible); assertFalse(syncBtn.isManaged)
+            assertFalse(syncBtn.parent.isVisible); assertFalse(syncBtn.parent.isManaged)
+            assertFalse(uploadBtn.isVisible); assertFalse(uploadBtn.isManaged)
+            assertFalse(uploadBtn.parent.isVisible); assertFalse(uploadBtn.parent.isManaged)
+            assertTrue(saveBtn.isVisible); assertTrue(saveBtn.isManaged)
+        }
+        open(f, f.service.documentSource, "one")
+        val key = f.service.items.documentKey("one")
+        val saveItemField = EditorView::class.java.getDeclaredField("saveMenuItem").apply { isAccessible = true }
+        val uploadItemField = EditorView::class.java.getDeclaredField("savedUploadMenuItem").apply { isAccessible = true }
+        val syncAllItemField = EditorView::class.java.getDeclaredField("syncAllMenuItem").apply { isAccessible = true }
+        fx {
+            edit(f.view.field, "changed")
+            val syncBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-sync-all") as? Button)
+            val saveBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-save") as? Button)
+            val uploadBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-upload") as? Button)
+            val saveItem = assertNotNull(saveItemField.get(f.view) as? MenuItem)
+            val uploadItem = assertNotNull(uploadItemField.get(f.view) as? MenuItem)
+            val syncAllItem = assertNotNull(syncAllItemField.get(f.view) as? MenuItem)
+
+            fun assertMatchesMenu() {
+                assertEquals(saveItem.isDisable, saveBtn.isDisable)
+                assertEquals(uploadItem.isDisable, uploadBtn.isDisable)
+                assertEquals(syncAllItem.isDisable, syncBtn.isDisable)
+            }
+
+            assertTrue(syncBtn.isVisible && uploadBtn.isVisible)
+            assertFalse(saveBtn.isDisable); assertFalse(uploadBtn.isDisable); assertFalse(syncBtn.isDisable)
+            assertMatchesMenu()
+
+            f.service.uploadingDocuments.add(key)
+            try {
+                assertTrue(saveBtn.isDisable); assertTrue(uploadBtn.isDisable); assertTrue(syncBtn.isDisable)
+                assertNotNull(installedTooltip(saveBtn.parent)?.text); assertNotNull(installedTooltip(uploadBtn.parent)?.text); assertNotNull(installedTooltip(syncBtn.parent)?.text)
+                assertMatchesMenu()
+            } finally { f.service.uploadingDocuments.remove(key) }
+
+            assertFalse(saveBtn.isDisable); assertFalse(uploadBtn.isDisable); assertFalse(syncBtn.isDisable)
+            assertMatchesMenu()
+
+            f.service.unresolvedUploadDocuments.add(key)
+            try {
+                assertTrue(saveBtn.isDisable); assertTrue(uploadBtn.isDisable); assertTrue(syncBtn.isDisable)
+                assertNotNull(installedTooltip(saveBtn.parent)?.text); assertNotNull(installedTooltip(uploadBtn.parent)?.text); assertNotNull(installedTooltip(syncBtn.parent)?.text)
+                assertMatchesMenu()
+            } finally { f.service.unresolvedUploadDocuments.remove(key) }
+
+            assertFalse(saveBtn.isDisable); assertFalse(uploadBtn.isDisable); assertFalse(syncBtn.isDisable)
+            assertMatchesMenu()
+        }
+    }
+
+    @Test fun `shops以外のカテゴリではdirectoryManifests未取得でも通常案内を表示しオフラインモードでは接続先ボタンを隠す`() = fixture { f ->
+        open(f, f.service.documentSource, "one")
+        fx {
+            val status = (f.main.idTabContainer.lookup("#editor-document-status") as Label).text
+            assertFalse(status.contains("反映基準が未取得"), "itemsで反映基準未取得と誤表示しない: $status")
+            assertFalse(status.contains("商品一覧"), "itemsで商品一覧と誤表示しない: $status")
+            assertTrue(status.contains("サーバーから取得"), "反映済みの通常案内を表示する: $status")
+        }
+        val offlineService = f.service.localService
+        val offlineStage = fx {
+            val loader = FXMLLoader(javaClass.getResource(AppScreen.BASE.fxml!!))
+            val root = loader.load<javafx.scene.Parent>()
+            val main = loader.getController<MainController>()
+            val s = Stage().apply { scene = Scene(root, 1000.0, 700.0); show() }
+            val editor = View(main, offlineService)
+            editor.setupActions(main.actionButtonContainer)
+            editor.start()
+            Triple(s, main, editor)
+        }
+        try {
+            await { fx { !offlineStage.second.loadingRunning } }
+            fx {
+                val syncBtn = assertNotNull(offlineStage.second.actionButtonContainer.lookup("#editor-action-sync-all") as? Button)
+                val saveBtn = assertNotNull(offlineStage.second.actionButtonContainer.lookup("#editor-action-save") as? Button)
+                val uploadBtn = assertNotNull(offlineStage.second.actionButtonContainer.lookup("#editor-action-upload") as? Button)
+                assertFalse(syncBtn.parent.isVisible); assertFalse(syncBtn.parent.isManaged)
+                assertFalse(uploadBtn.parent.isVisible); assertFalse(uploadBtn.parent.isManaged)
+                assertTrue(saveBtn.parent.isVisible); assertTrue(saveBtn.parent.isManaged)
+                assertTrue(saveBtn.isDisabled)
+                assertNotNull(installedTooltip(saveBtn.parent)?.text?.takeIf { it.isNotBlank() })
+            }
+        } finally {
+            val closed = CompletableFuture<Boolean>()
+            fx { offlineStage.third.onClose { closed.complete(it) } }
+            assertTrue(closed.get(15, TimeUnit.SECONDS))
+            fx { offlineStage.first.close() }
+        }
+    }
+
+    @Test fun `保留中の構造操作とupdateUploadState経由のUNKNOWN遷移で画面内ボタンと右ペインボタンが無効化されラッパーにツールチップが付く`() = fixture { f ->
+        val opened = CompletableFuture<Boolean>()
+        fx { EditorWindowManager.openDocument(f.service.shops.documentKey("fixture.apple")) { opened.complete(it) } }
+        assertTrue(opened.get(15, TimeUnit.SECONDS))
+        fx {
+            val server = tree(f, false)
+            nodes(server.root).single { it.value.key.category == "shops" && it.value.directory && it.value.key.id == "fixture" }.isExpanded = true
+            val row = nodes(server.root).single { it.value.key.category == "shops" && !it.value.directory && it.value.key.id == "fixture.apple" }
+            server.scrollTo(server.getRow(row)); f.stage.scene.root.applyCss(); f.stage.scene.root.layout()
+            val cell = server.lookupAll(".tree-cell").filterIsInstance<TreeCell<*>>().single { it.treeItem === row }
+            f.renameTo = "orange"
+            cell.contextMenu.items.last().fire()
+        }
+        await { fx { "fixture.orange" in f.shop.openDocumentIds(f.service.documentSource, "shops") } }
+        val syncAllItemField = EditorView::class.java.getDeclaredField("syncAllMenuItem").apply { isAccessible = true }
+        fx {
+            val syncBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-sync-all") as? Button)
+            val rightSyncBtn = assertNotNull(f.stage.scene.root.lookup("#upload-sync-all-shops") as? Button)
+            val syncAllItem = assertNotNull(syncAllItemField.get(f.shop) as? MenuItem)
+            assertTrue(syncBtn.isDisable, "保留構造操作ありでは上部全取得ボタンを無効化する")
+            assertEquals(syncAllItem.isDisable, syncBtn.isDisable)
+            assertTrue(rightSyncBtn.isDisable, "保留構造操作ありでは右ペイン全取得ボタンも無効化する")
+            assertNotNull(installedTooltip(syncBtn.parent)?.text?.takeIf { it.isNotBlank() })
+            assertNotNull(installedTooltip(rightSyncBtn.parent)?.text?.takeIf { it.isNotBlank() })
+        }
+        val key = f.service.shops.documentKey("fixture.orange")
+        val targetSource = f.service.documentSource as EditorDocumentSource.Server
+        fun operation(state: SavedUploadState) = SavedUploadOperation(
+            id = "op-375",
+            target = targetSource,
+            inputs = listOf(SavedUploadDocument(key, 1L, null, false, emptyMap())),
+            targetRevisions = listOf(SavedUploadTargetVersion(key, 1L)),
+            steps = listOf(SavedUploadStep(key, null, null, state = state))
+        )
+        fx {
+            val saveBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-save") as? Button)
+            val uploadBtn = assertNotNull(f.main.actionButtonContainer.lookup("#editor-action-upload") as? Button)
+            val rightSyncBtn = assertNotNull(f.stage.scene.root.lookup("#upload-sync-all-shops") as? Button)
+
+            f.service.updateUploadState(LocalDocumentSnapshot(f.service.documentSource, uploads = listOf(operation(SavedUploadState.WRITING))))
+            assertTrue(saveBtn.isDisable && uploadBtn.isDisable && rightSyncBtn.isDisable)
+            assertNotNull(installedTooltip(saveBtn.parent)?.text?.takeIf { it.isNotBlank() })
+            assertNotNull(installedTooltip(uploadBtn.parent)?.text?.takeIf { it.isNotBlank() })
+
+            f.service.updateUploadState(LocalDocumentSnapshot(f.service.documentSource, uploads = listOf(operation(SavedUploadState.UNKNOWN))))
+            assertTrue(saveBtn.isDisable && uploadBtn.isDisable && rightSyncBtn.isDisable)
+            assertNotNull(installedTooltip(saveBtn.parent)?.text?.takeIf { it.isNotBlank() })
+            assertNotNull(installedTooltip(uploadBtn.parent)?.text?.takeIf { it.isNotBlank() })
+
+            f.service.updateUploadState(LocalDocumentSnapshot(f.service.documentSource, uploads = listOf(operation(SavedUploadState.CONFIRMED))))
+            assertFalse(uploadBtn.isDisable)
+        }
+    }
+
+    @Test fun `独立データ表示中からの右ペイン全取得は接続先へ切り替えて実行し文書オープン競合時は割り込まない`() = fixture { f ->
+        val localProduct = MutableShopProductData("fixture.localonly", assertIs<StoreResult.Success<MutableItemBaseData>>(
+            f.remote.files.load(f.service.items.descriptor, "one")).value.internalId, 10L)
+        assertIs<StoreResult.Success<*>>(f.service.localService.shops.saveLocalDocument(localProduct.id, localProduct, emptyMap()))
+        val openedLocal = CompletableFuture<Boolean>()
+        fx { EditorWindowManager.openDocument(f.service.localService.shops.documentKey(localProduct.id)) { openedLocal.complete(it) } }
+        assertTrue(openedLocal.get(15, TimeUnit.SECONDS))
+        fx {
+            val syncButton = assertNotNull(f.stage.scene.root.lookup("#upload-sync-all-shops") as? Button)
+            syncButton.fire()
+        }
+        await {
+            fx {
+                (f.stage.scene.root.lookup("#upload-server-guide") as? Label)?.text == "開く・ID変更は商品行から"
+            }
+        }
+        idle(f)
+        val pendingField = EditorView::class.java.getDeclaredField("pendingRemoteSyncAll").apply { isAccessible = true }
+        val openLocalAgain = CompletableFuture<Boolean>()
+        fx {
+            pendingField.setBoolean(f.shop, true)
+            EditorWindowManager.openDocument(f.service.localService.shops.documentKey(localProduct.id)) { openLocalAgain.complete(it) }
+        }
+        assertTrue(openLocalAgain.get(15, TimeUnit.SECONDS))
+        fx {
+            assertFalse(pendingField.getBoolean(f.shop), "openDocument実行後は保留中の全取得が解除される")
+            val dataServiceField = EditorView::class.java.getDeclaredField("dataService").apply { isAccessible = true }
+            assertSame(f.service.localService, dataServiceField.get(f.shop))
+        }
+    }
+
+    private fun installedTooltip(node: javafx.scene.Node?): Tooltip? =
+        node?.properties?.get("javafx.scene.control.Tooltip") as? Tooltip
+
     @Test fun `空や破損した商品YAMLでもrefreshDocumentStatusが例外を出さず凍結設定まで完了する`() = fixture { f ->
         val key = f.service.shops.documentKey("fixture.apple")
         val opened = CompletableFuture<Boolean>()
@@ -633,7 +882,10 @@ class UploadWorkspacePanelsTest {
         override fun setupMainContent(selectData: MutableItemBaseData) {
             field = TextField(selectData.display.displayName).apply {
                 id = "plan-editor-name"
-                textProperty().addListener { _, _, value -> selectData.display.displayName = value }
+                textProperty().addListener { _, _, value ->
+                    selectData.display.displayName = value
+                    refreshSidebarState(selectData.id)
+                }
             }
             main.mainContentContainer.children.setAll(field)
         }
@@ -667,7 +919,10 @@ class UploadWorkspacePanelsTest {
         }
         override fun setupMainContent(selectData: MutableShopProductData) {
             field = TextField(selectData.purchasePrice.toString()).apply {
-                textProperty().addListener { _, _, value -> selectData.purchasePrice = value.toLongOrNull() }
+                textProperty().addListener { _, _, value ->
+                    selectData.purchasePrice = value.toLongOrNull()
+                    refreshSidebarState(selectData.id)
+                }
             }
             main.mainContentContainer.children.setAll(field)
         }

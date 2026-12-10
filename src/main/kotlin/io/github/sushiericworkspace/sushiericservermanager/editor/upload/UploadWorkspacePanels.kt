@@ -4,8 +4,11 @@ import io.github.sushiericworkspace.sushiericdatamodel.data.core.ManagedData
 import io.github.sushiericworkspace.sushiericservermanager.editor.service.*
 import io.github.sushiericworkspace.sushiericservermanager.editor.store.*
 import io.github.sushiericworkspace.sushiericservermanager.editor.view.EditorWindowManager
+import io.github.sushiericworkspace.sushiericservermanager.ui.AppTooltip
 import io.github.sushiericworkspace.sushiericservermanager.ui.dialog.CustomDialog
 import javafx.application.Platform
+import javafx.beans.value.ChangeListener
+import javafx.collections.SetChangeListener
 import javafx.scene.control.*
 import javafx.scene.input.*
 import javafx.scene.layout.*
@@ -37,6 +40,21 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
     private val state = Label("予約を読み込んでいます")
     private val refresh = Button("一覧を更新").apply { setOnAction { reload() } }
     private val apply = Button("予約を確認して一括実行").apply { id = "upload-plan-apply"; setOnAction { executeAll() } }
+    private val syncAllShops = Button("サーバーからすべて取得").apply {
+        id = "upload-sync-all-shops"
+        maxWidth = Double.MAX_VALUE
+        setOnAction { EditorWindowManager.synchronizeAll("shops") }
+    }
+    private val syncAllShopsBox = StackPane(syncAllShops).apply { maxWidth = Double.MAX_VALUE }
+    private var syncAllShopsTooltip: Tooltip? = null
+    private var shopsBaselineReady = false
+    private var hasPendingShopOperations = false
+    private val serverGuide = Label("編集を始める前に『サーバーからすべて取得』で最新の商品一覧と反映基準を取得してください").apply {
+        id = "upload-server-guide"
+        isWrapText = true
+    }
+    private val uploadStateListener = SetChangeListener<EditorDocumentKey> { refreshServerSyncState() }
+    private val activeSavesListener = ChangeListener<Number> { _, _, _ -> refreshServerSyncState() }
     val localPane = VBox(4.0, Label("このPCの独立データ"), local,
         button("別の宛先へコピー予約") {
             server.selectionModel.selectedItem?.value?.takeIf { it.directory }?.let { destination ->
@@ -45,7 +63,7 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
         }.apply { id = "upload-reserve-selection" }).apply {
         prefWidth = 220.0; minWidth = 100.0; VBox.setVgrow(local, Priority.ALWAYS)
     }
-    val serverPane = VBox(4.0, Label("接続先の商品"), Label("開く・ID変更は商品行から").apply { isWrapText = true }, server).apply {
+    val serverPane = VBox(4.0, Label("接続先の商品"), syncAllShopsBox, serverGuide, server).apply {
         prefWidth = 220.0; minWidth = 100.0; VBox.setVgrow(server, Priority.ALWAYS)
     }
     val planPane = TitledPane("別の宛先へコピー（送信予約）", VBox(4.0).apply {
@@ -92,6 +110,10 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
                         (requests[id]?.steps?.joinToString { it.key.id + ": " + it.state.displayName } ?: "台帳未読・保留") } ?: " | 未実行")
             }
         } }
+        target.uploadingDocuments.addListener(uploadStateListener)
+        target.unresolvedUploadDocuments.addListener(uploadStateListener)
+        target.activeSavesProperty.addListener(activeSavesListener)
+        refreshServerSyncState()
         reload()
     }
 
@@ -214,7 +236,31 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
     }
     private fun setBusy(value: Boolean) {
         busy = value; apply.isDisable = value; refresh.isDisable = value
+        refreshServerSyncState()
         if (!value && refreshPending) { refreshPending = false; Platform.runLater { reload() } }
+    }
+    internal fun refreshServerSyncState() {
+        val pendingShops = hasPendingShopOperations ||
+            EditorWindowManager.hasPendingStoreOperations(target.documentSource, "shops")
+        val unavailable = !target.sourceStore.isAvailable
+        val reason = when {
+            disposed || operationRunning || target.activeSaves > 0 -> "一覧・保存または反映処理の完了を待っています"
+            target.uploadingDocuments.any { it.category == "shops" } -> "反映確認中の商品があるため取得できません"
+            target.unresolvedUploadDocuments.any { it.category == "shops" } -> "結果不明の要求があるため取得できません。同じ要求を確認・照合してください"
+            unavailable -> "接続先が照合専用または結果不明の保全状態のため、新規の取得はできません"
+            pendingShops -> "保留中の構造操作があるため一括取得できません"
+            else -> null
+        }
+        syncAllShops.isDisable = reason != null
+        if (syncAllShopsTooltip?.text != reason) {
+            syncAllShopsTooltip?.let { Tooltip.uninstall(syncAllShopsBox, it) }
+            syncAllShopsTooltip = reason?.let { AppTooltip.create(it).also { tip -> Tooltip.install(syncAllShopsBox, tip) } }
+        }
+        serverGuide.text = when {
+            unavailable -> "接続先が照合専用または結果不明の保全状態のため、新規の取得はできません"
+            shopsBaselineReady -> "開く・ID変更は商品行から"
+            else -> "編集を始める前に『サーバーからすべて取得』で最新の商品一覧と反映基準を取得してください"
+        }
     }
     fun refreshDocuments() { if (operationRunning) refreshPending = true else reload() }
     private fun message(text: String) { state.text = text; planPane.isExpanded = true }
@@ -246,6 +292,17 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
                     }
                 }
             }
+            shopsBaselineReady = when (val loaded = result.requests) {
+                is StoreResult.Success -> loaded.value.directoryManifests["shops"] != null && loaded.value.directoryBaselines["shops"] != null
+                is StoreResult.Failure -> false
+            }
+            hasPendingShopOperations = when (val loaded = result.requests) {
+                is StoreResult.Success -> loaded.value.documents.any {
+                    it.key.category == "shops" && it.movedTo == null && it.pending != null && it.pending != it.savedPending
+                }
+                is StoreResult.Failure -> false
+            }
+            refreshServerSyncState()
             when (val loaded = result.plan) {
                 is StoreResult.Success -> displayPlan(loaded.value)
                 is StoreResult.Failure -> failed(loaded.error.detail ?: loaded.error.code.name)
@@ -375,11 +432,18 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
             readbackAction = null; reload()
         })
         readbackAction = action
+        refreshServerSyncState()
         action.readback(group.documents.map { SavedUploadSelection(it.key, it.targetId) }, group.operationId)
     }
 
     private fun finish(text: String) {
         target.uploadingDocuments.removeAll(held); held.clear(); setBusy(false); message(text)
     }
-    fun dispose() { disposed = true }
+    fun dispose() {
+        disposed = true
+        target.uploadingDocuments.removeListener(uploadStateListener)
+        target.unresolvedUploadDocuments.removeListener(uploadStateListener)
+        target.activeSavesProperty.removeListener(activeSavesListener)
+        refreshServerSyncState()
+    }
 }

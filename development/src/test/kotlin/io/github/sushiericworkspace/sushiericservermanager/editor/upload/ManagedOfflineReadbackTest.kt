@@ -19,6 +19,8 @@ import javafx.scene.Scene
 import javafx.scene.control.Button
 import javafx.scene.control.ButtonBar
 import javafx.scene.control.DialogPane
+import javafx.scene.control.Label
+import javafx.scene.control.Tooltip
 import javafx.scene.layout.VBox
 import javafx.stage.Stage
 import javafx.stage.Window
@@ -161,7 +163,7 @@ class ManagedOfflineReadbackTest {
         })
     }
 
-    @Test fun `EditorViewの全取得は同一HへDirectoryManifestsを送り確認後に基準へ保存する`() = withFixture { f ->
+    private fun withShopEditor(f: Fixture, action: (Stage, MainController, ShopEditorLogic) -> Unit) {
         startFx()
         var stage: Stage? = null
         var logic: ShopEditorLogic? = null
@@ -176,9 +178,9 @@ class ManagedOfflineReadbackTest {
                 logic = editor
                 editor.setupActions(main.actionButtonContainer)
                 editor.start()
-                main to editor
+                Triple(s, main, editor)
             }
-            val (main, editor) = loaded
+            val (s, main, editor) = loaded
             awaitCondition { onFx { !main.loadingRunning } }
             onFx {
                 EditorView::class.java.getDeclaredMethod("switchSource", EditorDataService::class.java)
@@ -189,6 +191,22 @@ class ManagedOfflineReadbackTest {
                 onFx { !main.loadingRunning && !main.operationRunning && dataServiceField.get(editor) === f.service }
             }
             f.service.submitIo {}.get(10, TimeUnit.SECONDS)
+            action(s, main, editor)
+        } finally {
+            logic?.let { editor ->
+                val closed = CompletableFuture<Boolean>()
+                onFx {
+                    Window.getWindows().toList().filterIsInstance<Stage>().filter { it.owner === stage }.forEach(Stage::close)
+                    editor.onClose { closed.complete(it) }
+                }
+                closed.get(15, TimeUnit.SECONDS)
+            }
+            stage?.let { s -> onFx { s.close() } }
+        }
+    }
+
+    @Test fun `EditorViewの全取得は同一HへDirectoryManifestsを送り確認後に基準へ保存する`() = withFixture { f ->
+        withShopEditor(f) { _, _, editor ->
             assertTrue(f.peer.calls.none { call ->
                 call.first == "writer-io" && call.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host") &&
                     HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
@@ -230,22 +248,93 @@ class ManagedOfflineReadbackTest {
             )
             val stored = assertIs<StoreResult.Success<LocalDocumentSnapshot>>(f.service.documents.read()).value
             assertEquals(expectedScopes, stored.directoryManifests[EditorDataDescriptors.shop.dataType.categoryDirName])
-        } finally {
-            logic?.let { editor ->
-                val closed = CompletableFuture<Boolean>()
-                onFx {
-                    Window.getWindows().toList().filterIsInstance<Stage>().filter { it.owner === stage }.forEach(Stage::close)
-                    editor.onClose { closed.complete(it) }
-                }
-                closed.get(15, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test fun `基準未取得の接続先作業コピーで画面内の全取得ボタン押下によりDirectoryManifestsとProductsが送られ案内が更新される`() = withFixture { f ->
+        withShopEditor(f) { _, main, editor ->
+            assertTrue(f.peer.calls.none { call ->
+                call.first == "writer-io" && call.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host") &&
+                    HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                        .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.DirectoryManifests
+            }, "初期表示ではDirectoryManifestsを送らない")
+
+            val beforeStatus = onFx { (main.idTabContainer.lookup("#editor-document-status") as Label).text }
+            assertTrue(beforeStatus.contains("サーバーからすべて取得"), "基準未取得時は全取得案内を表示する: $beforeStatus")
+
+            f.peer.calls.clear()
+            onFx {
+                val syncBtn = assertNotNull(main.actionButtonContainer.lookup("#editor-action-sync-all") as? Button)
+                assertFalse(syncBtn.isDisabled)
+                syncBtn.fire()
             }
-            stage?.let { s -> onFx { s.close() } }
+            val syncBusyField = EditorView::class.java.getDeclaredField("syncBusy").apply { isAccessible = true }
+            awaitCondition {
+                onFx {
+                    val pane = Window.getWindows().toList().mapNotNull { it.scene?.root as? DialogPane }.firstOrNull()
+                    if (pane != null) {
+                        val type = pane.buttonTypes.firstOrNull { it.buttonData == ButtonBar.ButtonData.OK_DONE }
+                            ?: pane.buttonTypes.firstOrNull()
+                        type?.let { (pane.lookupButton(it) as? Button)?.fire() }
+                        true
+                    } else false
+                }
+            }
+            awaitCondition { onFx { !(syncBusyField.get(editor) as Boolean) } }
+
+            val hostReads = f.peer.calls.filter {
+                it.first == "writer-io" && it.second["request"]?.jsonObject?.get("action") == JsonPrimitive("host") &&
+                    it.second["request"]?.jsonObject?.get("kind") == JsonPrimitive("read")
+            }
+            assertEquals(1, hostReads.count { call ->
+                HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                    .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.DirectoryManifests
+            })
+            assertTrue(hostReads.any { call ->
+                HostAdapterCodec.decodeRequest(call.second.getValue("request").jsonObject
+                    .getValue("requestJson").jsonPrimitive.content.encodeToByteArray()).action is HostAdapterAction.Products
+            })
+            val afterStatus = onFx { (main.idTabContainer.lookup("#editor-document-status") as Label).text }
+            assertFalse(afterStatus.contains("反映基準が未取得"), "全取得後は未取得案内が解消される: $afterStatus")
+        }
+    }
+
+    @Test fun `lookup専用接続とUNKNOWN保全状態では画面内の全取得ボタンが無効化され新規送信が0件`() {
+        for (state in listOf("lookup", "unknown")) withFixture { f ->
+            assertIs<StoreResult.Success<*>>(f.service.shops.listStoreResources())
+            f.pending(state)
+            f.peer.calls.clear()
+            withShopEditor(f) { stage, main, editor ->
+                val panels = onFx { UploadWorkspacePanels(f.service) { stage } }
+                try {
+                    awaitCondition { onFx { !panels.operationRunning } }
+                    onFx {
+                        val syncBtn = assertNotNull(main.actionButtonContainer.lookup("#editor-action-sync-all") as? Button)
+                        val uploadBtn = assertNotNull(main.actionButtonContainer.lookup("#editor-action-upload") as? Button)
+                        val rightSyncBtn = assertNotNull(panels.serverPane.lookup("#upload-sync-all-shops") as? Button)
+                        val rightGuide = assertNotNull(panels.serverPane.lookup("#upload-server-guide") as? Label)
+                        assertTrue(syncBtn.isDisabled, "$state では上部全取得ボタンが無効化される")
+                        assertTrue(uploadBtn.isDisabled, "$state では上部反映ボタンが無効化される")
+                        assertTrue(rightSyncBtn.isDisabled, "$state では右ペイン全取得ボタンが無効化される")
+                        assertNotNull((syncBtn.parent.properties["javafx.scene.control.Tooltip"] as? Tooltip)?.text?.takeIf { it.isNotBlank() })
+                        assertNotNull((uploadBtn.parent.properties["javafx.scene.control.Tooltip"] as? Tooltip)?.text?.takeIf { it.isNotBlank() })
+                        assertNotNull((rightSyncBtn.parent.properties["javafx.scene.control.Tooltip"] as? Tooltip)?.text?.takeIf { it.isNotBlank() })
+                        assertTrue(rightGuide.text.contains("新規の取得はできません"), "$state では右ペイン案内も保全状態を示す: ${rightGuide.text}")
+                        editor.onSynchronizeAll()
+                    }
+                    f.service.submitIo {}.get(10, TimeUnit.SECONDS)
+                    assertTrue(f.peer.calls.isEmpty(), "$state では新規送信が0件")
+                } finally {
+                    onFx { panels.dispose() }
+                }
+            }
         }
     }
 
     private fun startFx() {
         val latch = CountDownLatch(1)
-        try { Platform.startup { latch.countDown() } } catch (_: IllegalStateException) { latch.countDown() }
+        try { Platform.startup { Platform.setImplicitExit(false); latch.countDown() } }
+        catch (_: IllegalStateException) { Platform.runLater { Platform.setImplicitExit(false); latch.countDown() } }
         check(latch.await(15, TimeUnit.SECONDS))
     }
 
