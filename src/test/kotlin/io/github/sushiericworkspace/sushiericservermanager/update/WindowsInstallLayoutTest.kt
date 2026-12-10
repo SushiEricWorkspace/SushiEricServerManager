@@ -18,29 +18,41 @@ class WindowsInstallLayoutTest {
         val data = File(root, "データ 領域").apply { mkdirs() }
         val app = File(data, "app")
         val install = if (legacy) data else app.apply { mkdirs() }
-        val exe = File(install, "Manager.cmd")
+        val exe = File(install, "Manager.exe")
         val marker = File(root, "relaunch.txt")
+        val pidFile = File(root, "relaunch.pid")
         val config = File(data, "config.json").apply { writeText("設定") }
         File(data, "ssh").mkdirs()
         File(data, "ssh/known_hosts").writeText("test")
         File(data, "offline/nested").mkdirs()
         File(data, "offline/nested/item.yml").writeText("id: item")
-        exe.writeText("@echo off\r\necho old>\"${marker.path}\"\r\n")
-        val installerScript = File(root, "install.ps1")
-        val installer = File(root, "install.cmd")
+        WindowsGuiStubCompiler.writeMarkerExe(exe, marker, "old", pidFile)
+        val newExe = File(root, "new.exe")
+        WindowsGuiStubCompiler.writeMarkerExe(newExe, marker, "new", pidFile)
+        val installer = File(root, "install.exe")
         // 疑似インストーラーの削除対象はcreateTempDirectoryの子であることを先に確認します。
         assertTrue(install.canonicalFile.toPath().startsWith(root.canonicalFile.toPath()))
-        val escapedInstall = install.path.replace("'", "''")
-        val escapedApp = app.path.replace("'", "''")
-        val installText = """
-            ${'$'}ErrorActionPreference = 'Stop'
-            Remove-Item -LiteralPath '$escapedInstall' -Recurse -Force
-            New-Item -ItemType Directory -Path '$escapedApp' -Force | Out-Null
-            Copy-Item -LiteralPath '${File(root, "new.cmd").path.replace("'", "''")}' -Destination '$escapedApp/Manager.cmd'
+        val installSource = """
+            using System.IO;
+
+            internal static class Program
+            {
+                public static int Main()
+                {
+                    string installDir = ${WindowsGuiStubCompiler.csString(install.absolutePath)};
+                    string appDir = ${WindowsGuiStubCompiler.csString(app.absolutePath)};
+                    string newExe = ${WindowsGuiStubCompiler.csString(newExe.absolutePath)};
+                    if (Directory.Exists(installDir))
+                    {
+                        Directory.Delete(installDir, true);
+                    }
+                    Directory.CreateDirectory(appDir);
+                    File.Copy(newExe, Path.Combine(appDir, "Manager.exe"));
+                    return 0;
+                }
+            }
         """.trimIndent()
-        installerScript.writeBytes(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + installText.toByteArray(Charsets.UTF_8))
-        File(root, "new.cmd").writeText("@echo off\r\necho new>\"${marker.path}\"\r\n")
-        installer.writeText("@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"${installerScript.path}\"\r\nexit /b %errorlevel%\r\n")
+        WindowsGuiStubCompiler.compile(installer, installSource)
         try {
             val result = File(data, "update-result.json")
             val updater = WindowsUpdater(exe, data, result, processId = 2_000_000_000L)
@@ -52,11 +64,12 @@ class WindowsInstallLayoutTest {
             assertEquals("設定", config.readText())
             assertEquals("test", File(data, "ssh/known_hosts").readText())
             assertEquals("id: item", File(data, "offline/nested/item.yml").readText())
-            repeat(50) { if (!marker.exists()) Thread.sleep(100) }
+            WindowsGuiStubCompiler.waitForMarkerAndExit(marker, pidFile)
             assertEquals("new", marker.readText().trim())
         } finally {
             // このテストで生成した一時ディレクトリだけを削除します。
-            root.deleteRecursively()
+            WindowsGuiStubCompiler.waitForProcessExit(pidFile)
+            assertTrue(root.deleteRecursively(), "一時ディレクトリを削除できませんでした: ${root.absolutePath}")
         }
     }
 }
