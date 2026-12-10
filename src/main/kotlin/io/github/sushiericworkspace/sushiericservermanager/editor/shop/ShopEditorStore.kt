@@ -11,7 +11,8 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.store.*
 /** 接続のI/Oキューで使用し、画面確認に使った最新の定義hashを保存要求まで保持します。 */
 class ShopEditorStore(private val session: ShopSaveSession, private val writable: () -> Boolean = { true },
     private val canReconcileOriginal: ((HostAdapterRequest) -> Boolean)? = null,
-    private val completeOriginal: (HostAdapterRequest) -> Boolean = { false }) {
+    private val completeOriginal: (HostAdapterRequest) -> Boolean = { false },
+    private val lookupReconcile: ((HostAdapterRequest) -> HostAdapterResponse)? = null) {
     fun close() = session.close()
     internal fun historySource() = session.historySource()
     internal val databaseBinding get() = session.databaseBinding()
@@ -26,7 +27,15 @@ class ShopEditorStore(private val session: ShopSaveSession, private val writable
         binding: PostgresRunBinding? = null): StoreResult<Unit> = try {
         check(if (reconcile) canReconcileOriginal?.invoke(request) ?: writable() else writable()) { "この接続は読取専用です。" }
         require(binding == databaseBinding) { "商品要求のDB/world/generationが接続先と一致しません。再確認してください。" }
-        val response = if (reconcile) session.reconcile(request) else session.execute(request)
+        val response = if (reconcile) {
+            lookupReconcile?.let { direct ->
+                direct(request).also {
+                    require(it.requestId == request.requestId && it.version == 1)
+                    require(it.status != HostAdapterStatus.SUCCESS || it.result is HostAdapterResult.Edited)
+                    require(it.status != HostAdapterStatus.SUCCESS || !it.rejectedBeforeEffect)
+                }
+            } ?: session.reconcile(request)
+        } else session.execute(request)
         if (response.status == HostAdapterStatus.SUCCESS && response.result is HostAdapterResult.Edited)
             StoreResult.Success(Unit)
         else failure(request.requestId, response)
@@ -112,6 +121,7 @@ class ShopEditorStore(private val session: ShopSaveSession, private val writable
 
     /** UIで元要求を確認してから呼びます。新IDの再試行には変換しません。 */
     fun reconcile(): HostAdapterResponse {
+        check(lookupReconcile == null) { "照合専用接続では保存待ち記録の照合ではなく元要求を指定して照合してください。" }
         val originalGuard = canReconcileOriginal
         check(if (originalGuard == null) writable() else originalGuard(requireNotNull(session.pending()))) {
             "元要求を照合できません。"

@@ -614,7 +614,7 @@ abstract class EditorView<T : ManagedData<T, *>>(
         if (!initialSourceResolved) {
             initialSourceResolved = true
             val savedSource = WorkspaceManager.current?.documentSource(main.shortcutRoot)
-            if (connectedService.isRemote && savedSource == connectedService.cacheIdentity) {
+            if (connectedService.isRemote && (connectedService.isLookupOnly || savedSource == connectedService.cacheIdentity)) {
                 dataService.activeSavesProperty.removeListener(saveListener)
                 dataService = connectedService
                 dataAccess = connectedService.documentAccess(dataAccess.descriptor)

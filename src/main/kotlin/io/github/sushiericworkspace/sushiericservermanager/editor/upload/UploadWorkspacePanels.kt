@@ -215,6 +215,7 @@ internal class UploadWorkspacePanels(private val target: EditorDataService, priv
     }
 
     private fun mutate(action: (UploadPlan) -> StoreResult<UploadPlan>) {
+        if (target.isLookupOnly) { failed("照合専用接続では送信予約を変更できません。"); return }
         val current = plan ?: run { setBusy(false); return }
         setBusy(true)
         target.submitIo { action(current) }.whenComplete { result, error -> Platform.runLater {

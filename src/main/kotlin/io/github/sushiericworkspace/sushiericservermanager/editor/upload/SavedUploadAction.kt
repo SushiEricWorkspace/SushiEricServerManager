@@ -47,6 +47,28 @@ internal class SavedUploadAction(
     fun startCategory(category: String, readbackOnly: Boolean = false) {
         if (busy) return
         busy = true
+        if (readbackOnly) {
+            target.submitIo { target.documents.read() }.whenComplete { loaded, error ->
+                Platform.runLater {
+                    if (error != null) { failed(StoreError(StoreErrorCode.IO_ERROR, cause = error)); return@runLater }
+                    if (loaded is StoreResult.Failure) { failed(loaded.error); return@runLater }
+                    if (!isActive() || cancelled) { finish(); return@runLater }
+                    val snapshot = (loaded as? StoreResult.Success)?.value
+                        ?: run { failed(StoreError(StoreErrorCode.IO_ERROR)); return@runLater }
+                    val selections = snapshot.uploads
+                        .filter { !it.complete }
+                        .flatMap { it.inputs }
+                        .filter { it.key.category == category }
+                        .map { it.key }
+                        .distinct()
+                        .map { SavedUploadSelection(it) }
+                    busy = false
+                    if (selections.isEmpty()) { finish(); message("読戻し", "選択文書に結果不明の操作はありません。"); return@runLater }
+                    readback(selections)
+                }
+            }
+            return
+        }
         origin.submitIo { origin.documents.read() }.whenComplete { loaded, error ->
             Platform.runLater {
                 if (error != null) { failed(StoreError(StoreErrorCode.IO_ERROR, cause = error)); return@runLater }
@@ -55,12 +77,12 @@ internal class SavedUploadAction(
                 val records = (loaded as? StoreResult.Success)?.value?.documents
                     ?: run { failed(StoreError(StoreErrorCode.IO_ERROR)); return@runLater }
                 val selections = records.filter { it.key.category == category &&
-                    (readbackOnly || it.saved != null || it.savedDeleted) &&
-                    (readbackOnly || !origin.isRemote || it.unreflected != false || it.savedPending != null)
+                    (it.saved != null || it.savedDeleted) &&
+                    (!origin.isRemote || it.unreflected != false || it.savedPending != null)
                 }.map { SavedUploadSelection(it.key) }
                 busy = false
                 if (selections.isEmpty()) { finish(); message("アップロード", "対象の保存済み差分はありません。"); return@runLater }
-                if (readbackOnly) readback(selections) else start(selections)
+                start(selections)
             }
         }
     }
@@ -156,7 +178,8 @@ internal class SavedUploadAction(
                     dialogPane.buttonTypes.addAll(ButtonType("読戻しで確認", ButtonBar.ButtonData.OK_DONE), ButtonType.CANCEL)
                 }.showAndWait().orElse(ButtonType.CANCEL).buttonData == ButtonBar.ButtonData.OK_DONE
                 if (!accepted || !isActive() || cancelled) { finish(); return@runLater }
-                val progress = SavedUploadProgress(owner, origin.cacheIdentity + " → " + target.cacheIdentity).also { it.show() }
+                val sourceLabel = operation.inputs.map { it.key.source.directory }.distinct().singleOrNull() ?: origin.cacheIdentity
+                val progress = SavedUploadProgress(owner, sourceLabel + " → " + target.cacheIdentity).also { it.show() }
                 progress.attach(operation)
                 target.submitIo { SavedUploadExecutor(origin, target).readback(operation) }
                     .whenComplete { completed, failure -> complete(completed, failure, progress) }
@@ -214,7 +237,9 @@ internal class SavedUploadAction(
     ) {
         target.submitIo { target.documents.read() }.whenComplete { loaded, readError ->
             Platform.runLater {
-                progress.finish((loaded as? StoreResult.Success)?.value?.uploads.orEmpty())
+                val progressUploads = if (target.isLookupOnly && result is StoreResult.Success) listOf(result.value)
+                    else (loaded as? StoreResult.Success)?.value?.uploads.orEmpty()
+                progress.finish(progressUploads)
                 if (loaded is StoreResult.Success) {
                     target.updateUploadState(loaded.value)
                     loaded.value.uploads.singleOrNull { it.id == requestId }?.let { recorded ->

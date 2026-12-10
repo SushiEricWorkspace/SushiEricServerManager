@@ -27,10 +27,12 @@ class ManagedEditorDataStore(val session: ManagedSession, private val compatibil
     init { session.compatibilityWritable = compatibility.writable }
     private val offline = session.profile.mode == ManagedMode.OFFLINE_PG
     private val transport = if (offline) ManagedOfflineShopTransport(session, reconnect) else null
+    override val isLookupOnly get() = session.offline?.lookupOnly == true
     override val shopProducts: ShopEditorStore? = transport?.let { adapter ->
         ShopEditorStore(ShopSaveSession(adapter, session.workspace.resolve("shop-pending.json").toPath()),
             writable = { isWritable }, canReconcileOriginal = adapter::canReconcileOriginal,
-            completeOriginal = adapter::confirmed)
+            completeOriginal = adapter::confirmed,
+            lookupReconcile = if (isLookupOnly) adapter::reconcile else null)
     }
     override fun closeDatabase() { shopProducts?.close() }
     override fun canReconcileProduct(request: HostAdapterRequest, binding: PostgresRunBinding?): Boolean =

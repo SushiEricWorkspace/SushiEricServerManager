@@ -36,7 +36,7 @@ internal class LocalWorkingDataStore(
     private fun <T : ManagedData<T, *>> initialize(descriptor: EditorDataDescriptor<T>): LocalDocumentSnapshot {
         val before = snapshot()
         val category = descriptor.dataType.categoryDirName
-        if (category in before.initializedCategories) return before
+        if (category in before.initializedCategories || service.isLookupOnly) return before
         val importSource = if (source.kind == EditorDataStoreKind.LOCAL) service.localImportStore().value() else source
         val resources = importSource.list(descriptor).value()
         val directories = importSource.listDirectories(descriptor).value().toSet()
@@ -104,6 +104,7 @@ internal class LocalWorkingDataStore(
     }
 
     override fun <T : ManagedData<T, *>> save(descriptor: EditorDataDescriptor<T>, id: String, data: T): StoreResult<Unit> = result {
+        if (service.isLookupOnly) throw DocumentFailure(StoreError(StoreErrorCode.PERMISSION_DENIED, id))
         val before = initialize(descriptor)
         val key = access(descriptor).documentKey(id)
         val version = LocalDocumentVersion(key, before.documents.firstOrNull { it.key == key }?.revision ?: 0L)
@@ -123,6 +124,7 @@ internal class LocalWorkingDataStore(
     }
 
     internal fun <T : ManagedData<T, *>> renameTo(descriptor: EditorDataDescriptor<T>, oldId: String, newId: String): StoreResult<Unit> = result {
+        if (service.isLookupOnly) throw DocumentFailure(StoreError(StoreErrorCode.PERMISSION_DENIED, oldId))
         require(descriptor.isValidId(oldId) && descriptor.isValidId(newId)) { "IDが不正です。" }
         val before = initialize(descriptor)
         val access = access(descriptor)
@@ -148,6 +150,7 @@ internal class LocalWorkingDataStore(
     }
 
     override fun <T : ManagedData<T, *>> delete(descriptor: EditorDataDescriptor<T>, id: String): StoreResult<Unit> = result {
+        if (service.isLookupOnly) throw DocumentFailure(StoreError(StoreErrorCode.PERMISSION_DENIED, id))
         val before = initialize(descriptor)
         if (before.documents.none { it.key == access(descriptor).documentKey(id) && it.saved != null && !it.savedDeleted })
             throw DocumentFailure(StoreError(StoreErrorCode.FILE_NOT_FOUND, id))
@@ -164,6 +167,7 @@ internal class LocalWorkingDataStore(
     }
 
     override fun <T : ManagedData<T, *>> createDirectory(descriptor: EditorDataDescriptor<T>, directory: String): StoreResult<Unit> = result {
+        if (service.isLookupOnly) throw DocumentFailure(StoreError(StoreErrorCode.PERMISSION_DENIED, directory))
         require(StorePathValidator.isValidId(directory)) { "ディレクトリIDが不正です。" }
         val before = initialize(descriptor)
         val category = descriptor.dataType.categoryDirName
@@ -184,6 +188,7 @@ internal class LocalWorkingDataStore(
     internal fun <T : ManagedData<T, *>> deleteDirectorySnapshot(
         descriptor: EditorDataDescriptor<T>, directory: String
     ): StoreResult<LocalDocumentSnapshot> = result {
+        if (service.isLookupOnly) throw DocumentFailure(StoreError(StoreErrorCode.PERMISSION_DENIED, directory))
         require(StorePathValidator.isValidId(directory)) { "ディレクトリIDが不正です。" }
         val before = initialize(descriptor)
         val category = descriptor.dataType.categoryDirName
@@ -201,6 +206,7 @@ internal class LocalWorkingDataStore(
         val key = EditorDocumentKey(service.documentSource, "text", relativePath)
         val record = snapshot().documents.firstOrNull { it.key == key }
         record?.saved ?: run {
+            if (service.isLookupOnly) return@result source.readText(relativePath).value()
             val text = source.readText(relativePath).value()
             val initial = LocalDocumentRecord(key, editing = text, original = text, saved = text,
                 baseline = text.takeIf { source.kind == EditorDataStoreKind.REMOTE },
@@ -211,6 +217,7 @@ internal class LocalWorkingDataStore(
     }
 
     override fun writeText(relativePath: String, text: String): StoreResult<Unit> = result {
+        if (service.isLookupOnly) throw DocumentFailure(StoreError(StoreErrorCode.PERMISSION_DENIED, relativePath))
         val key = EditorDocumentKey(service.documentSource, "text", relativePath)
         val previous = snapshot().documents.firstOrNull { it.key == key } ?: LocalDocumentRecord(key)
         service.documents.publish(mapOf(key to previous.revision), listOf(previous.copy(

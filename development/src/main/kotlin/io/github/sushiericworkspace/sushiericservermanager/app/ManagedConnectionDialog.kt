@@ -389,12 +389,11 @@ internal object ManagedConnectionDialog {
                 val original = file("前回の保存記録（host-original.json）を選択") ?: return@setOnAction
                 val record = file("前回の使用記録（完了した操作のJSON）を選択") ?: return@setOnAction
                 val documents = DirectoryChooser().apply { title = "前回の保存元と宛先を保管したバックアップフォルダーを選択" }.showDialog(stage) ?: return@setOnAction
-                val local = DirectoryChooser().apply { title = "前回のローカル保存先フォルダーを選択" }.showDialog(stage) ?: return@setOnAction
                 val current = service!!.profile
                 val owner = presetOwner.text
                 if (!confirm("前回の保存結果だけを確認します。新しい編集や保存の再送はしません。選んだ記録とバックアップは保持します。")) return@setOnAction
                 background(message = "前回の保存結果を確認する接続を準備しています。") {
-                    val selected = Selection(current.lookupProfile(record.toPath(), owner), lookupBackup = ManagedLookupBackup(original, documents, local))
+                    val selected = Selection(current.lookupProfile(record.toPath(), owner), lookupBackup = ManagedLookupBackup(original, documents))
                     return@background { result = selected; stage.close() }
                 }
             } else {
