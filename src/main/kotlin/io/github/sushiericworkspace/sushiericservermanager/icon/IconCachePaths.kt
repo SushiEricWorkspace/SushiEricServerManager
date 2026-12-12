@@ -35,6 +35,9 @@ class IconCachePaths(
     /** Minecraft 公式入力キャッシュディレクトリ（`mc-assets/`）。 */
     val mcAssetsDir: Path = this.rootDir.resolve("mc-assets").normalize()
 
+    /** カスタムプレイヤーヘッド画像のキャッシュディレクトリ（`head-skins/`）。 */
+    val headSkinsDir: Path = this.rootDir.resolve("head-skins").normalize()
+
     /** 現在有効な世代を記録するメタデータファイル（`active-generation.json`）。 */
     val activeGenerationFile: Path = this.rootDir.resolve("active-generation.json").normalize()
 
