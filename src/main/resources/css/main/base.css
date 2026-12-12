@@ -297,6 +297,8 @@
     -fx-background-color: -fx-selected-color;
 }
 
+#rootPane > .scroll-bar:horizontal,
+#mainScroll > .scroll-bar:horizontal,
 .editor-form-scroll > .scroll-bar:horizontal,
 .editor-preview-scroll > .scroll-bar:horizontal {
     -fx-opacity: 1;

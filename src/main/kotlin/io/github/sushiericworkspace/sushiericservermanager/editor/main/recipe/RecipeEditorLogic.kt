@@ -182,8 +182,8 @@ internal class RecipeEditorLogic(main: MainController, service: EditorDataServic
             recipeBoard, Label("要求スキルレベル"), skillFields, Label("要求実績（すべて達成が必要）"),
             HBox(10.0, achievementSelector, addAchievement).apply { alignment = Pos.CENTER_LEFT }, achievements,
             refreshButton, warnings
-        ).apply { padding = Insets(20.0) }
-        val scroll = ScrollPane(form).apply { isFitToWidth = true; minWidth = Region.USE_PREF_SIZE; minHeight = 0.0 }
+        ).apply { padding = Insets(20.0); minWidth = Region.USE_PREF_SIZE }
+        val scroll = ScrollPane(form).apply { isFitToWidth = true; minWidth = 240.0; minHeight = 0.0; styleClass.add("editor-form-scroll") }
         main.mainContentContainer.children.setAll(HBox(16.0, scroll, recipeBoard.palette).apply {
             minHeight = 0.0; maxWidth = Double.MAX_VALUE
             HBox.setHgrow(scroll, Priority.ALWAYS)

@@ -24,7 +24,7 @@ class EditorBaseLayoutTest {
         val sidebarWidth = sidebar.getAttribute("prefWidth").toDouble()
 
         assertEquals(1560.0, windowWidth)
-        assertEquals(410.0, sidebar.getAttribute("minWidth").toDouble())
+        assertEquals(450.0, sidebar.getAttribute("minWidth").toDouble())
         assertEquals(450.0, sidebarWidth)
         assertEquals(1110.0, windowWidth - sidebarWidth)
     }

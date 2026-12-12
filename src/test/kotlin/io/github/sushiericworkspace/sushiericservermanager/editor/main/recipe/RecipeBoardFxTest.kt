@@ -21,6 +21,7 @@ import io.github.sushiericworkspace.sushiericservermanager.editor.view.EditorVie
 import io.github.sushiericworkspace.sushiericservermanager.ui.theme.ThemeManager
 import javafx.application.Platform
 import javafx.event.Event
+import javafx.geometry.Orientation
 import javafx.fxml.FXMLLoader
 import javafx.scene.Node
 import javafx.scene.Parent
@@ -117,6 +118,62 @@ class RecipeBoardFxTest {
         RecipeFxFixture.create(directory.resolve("focus"), missingResult = true).use { f ->
             fx { f.logic.focusSelectedError() }
             awaitFx { f.stage.scene.focusOwner === f.root.lookup("#recipe-result") }
+        }
+    }
+
+    @Test
+    fun 狭いエディター領域でも5x5盤面右端と完成品とパレットへ可視の横スクロールで到達する() {
+        startFx()
+        RecipeFxFixture.create(directory, itemCount = 20).use { f ->
+            val targets = listOf("recipe-ingredient-0", "recipe-ingredient-4", "recipe-ingredient-24", "recipe-result", "recipe-count", "recipe-palette-search", "recipe-palette-list")
+            // Windows 150%の左右分割、macOSの上下分割、パレットが常時見える中間幅、外枠も溢れる幅、単独表示
+            for ((width, height) in listOf(800.0 to 700.0, 860.0 to 420.0, 1150.0 to 700.0, 600.0 to 400.0, 1560.0 to 800.0)) {
+                fx { f.stage.width = width; f.stage.height = height }
+                Thread.sleep(250)
+                fx {
+                    f.layout()
+                    val size = "stage=${f.stage.width}x${f.stage.height} scene=${f.stage.scene.width}x${f.stage.scene.height}"
+                    val board = f.board()
+                    val scrolls = generateSequence(board.parent) { it.parent }.filterIsInstance<ScrollPane>().toList()
+                    val (form, mainScroll, rootPane) = scrolls
+                    fun overflow(scroll: ScrollPane) = scroll.content.layoutBounds.width > scroll.viewportBounds.width + 1.0
+                    for (scroll in scrolls) {
+                        val bar = scroll.lookupAll(".scroll-bar").filterIsInstance<ScrollBar>().single { it.parent === scroll && it.orientation == Orientation.HORIZONTAL }
+                        if (overflow(scroll)) assertTrue(bar.isVisible && bar.opacity == 1.0 && bar.height >= 12.0, "${scroll.id ?: "form"}の横スクロールバーを操作できません: $size")
+                        else assertFalse(bar.isVisible, "${scroll.id ?: "form"}に不要な横スクロールバーがあります: $size")
+                    }
+                    when (width) {
+                        1150.0 -> {
+                            assertTrue(overflow(form) && !overflow(mainScroll) && !overflow(rootPane), size)
+                            val paletteY = board.palette.localToScene(board.palette.boundsInLocal).minY
+                            form.vvalue = 1.0; f.layout()
+                            assertEquals(paletteY, board.palette.localToScene(board.palette.boundsInLocal).minY, 0.5)
+                            form.vvalue = 0.0
+                        }
+                        1560.0 -> assertTrue(scrolls.none(::overflow), size)
+                    }
+                    for (id in targets) {
+                        val node = assertNotNull(f.root.lookup("#$id"))
+                        val ancestors = generateSequence(node.parent) { it.parent }.filterIsInstance<ScrollPane>().toList()
+                        for (scroll in ancestors) {
+                            val bounds = scroll.content.sceneToLocal(node.localToScene(node.layoutBounds))
+                            val content = scroll.content.layoutBounds
+                            val viewport = scroll.viewportBounds
+                            if (content.width > viewport.width) scroll.hvalue = ((bounds.maxX - viewport.width) / (content.width - viewport.width)).coerceIn(0.0, 1.0)
+                            f.layout()
+                        }
+                        // 表示領域より広い入力欄は、右端を含めて最も狭い表示領域の幅だけ見えればよい
+                        val bounds = node.localToScene(node.layoutBounds)
+                        val areas = ancestors.map { scroll -> scroll.lookup(".viewport").let { it.localToScene(it.layoutBounds) } }
+                        val visibleMin = maxOf(bounds.minX, 0.0, areas.maxOf { it.minX })
+                        val visibleMax = minOf(bounds.maxX, f.stage.scene.width, areas.minOf { it.maxX })
+                        assertTrue(visibleMax >= bounds.maxX - 1.0 && visibleMax - visibleMin >= minOf(bounds.width, areas.minOf { it.width }) - 2.0,
+                            "$id が切れています: $bounds / $areas $size")
+                    }
+                    assertTrue(board.palette.lookup("#recipe-palette-list").lookupAll(".scroll-bar").all { it.opacity == 0.0 })
+                    export(f.stage.scene.snapshot(null), "recipe-narrow-${width.toInt()}")
+                }
+            }
         }
     }
 
