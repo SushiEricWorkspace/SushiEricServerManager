@@ -4,7 +4,7 @@
 OS標準の最小化・最大化・閉じるボタンはJavaFXのネイティブ装飾を維持します。左右の予約paddingを無効化せず、メニューと設定ボタンはドラッグ対象から除外し、アプリ名とHeaderBarの背景を移動領域にします。
 
 Windowsでは「ファイル・編集・表示・サーバー・ウィンドウ・ヘルプ」、アプリ名、設定、右端のOS標準ボタンの順です。
-macOSではMenuBarをシステムメニューへ移し、左のOS標準ボタンを維持します。JavaFX 27のstandalone installDist launcherではOS登録名が`java`となる制約を実機で確認しています。
+macOSではMenuBarをStage接続時にシステムメニューへ移し（離脱時に解除）、左のOS標準ボタンを維持します。JavaFX 27のstandalone installDist launcherではOS登録名が`java`となる制約を実機で確認しています。
 設定メニューは入口だけを置き、外観とキーボードショートカットの項目は未有効です。
 Windowsの一般的なSnap領域に収まるよう、Stageの最小幅を500px、共通rootを480pxとし、上部メニューの余白を小さくしています。
 狭い幅ではアプリ名をellipsis表示し、Tooltipで全文を確認できます。接続状態は折り返し、接続の詳細ボタンは推奨幅を維持します。

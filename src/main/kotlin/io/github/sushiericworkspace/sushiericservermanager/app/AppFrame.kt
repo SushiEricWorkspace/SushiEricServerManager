@@ -34,7 +34,7 @@ internal class AppFrame(private val screen: AppScreen, content: Parent) : Border
     private val notices = VBox(4.0).apply { id = "applicationNotifications" }
     private var removeNotificationListener: (() -> Unit)? = null
     private val status = Label().apply { id = "connectionStatus"; isWrapText = true; minWidth = 0.0 }
-    private val menuBar = MenuBar().apply { id = "applicationMenu"; isUseSystemMenuBar = isMac }
+    private val menuBar = MenuBar().apply { id = "applicationMenu" }
     private val header = HeaderBar().apply { id = "applicationHeader" }
     private val back = Button().apply { id = "navigateBack"; setOnAction { goBack() } }
     private val disconnect = Button("切断").apply { id = "disconnectSession"; setOnAction { disconnect() } }
@@ -103,6 +103,10 @@ internal class AppFrame(private val screen: AppScreen, content: Parent) : Border
         removeNotificationListener?.invoke()
         removeNotificationListener = null
         observedStage = owner
+        if (isMac) {
+            menuBar.isUseSystemMenuBar = false
+            if (owner != null) menuBar.isUseSystemMenuBar = true
+        }
         if (owner == null) return
         if (!owner.isShowing) owner.initStyle(StageStyle.EXTENDED)
         owner.minWidth = maxOf(owner.minWidth, 500.0)
