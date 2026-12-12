@@ -3,7 +3,9 @@
 上部「設定」→「外観」でライト・ダークを選択すると、表示中の画面・確認ダイアログ・Popupへ即時反映し、config.jsonのthemeへLIGHT/DARKを保存します。次の起動でも同じ配色を使用します。
 既存設定にthemeがない場合はDARKを使用し、監視間隔・一覧の展開状態・履歴UUID表示の値を保持します。未知のtheme値は既存JSON読込と同様にデコード失敗となり、JsonFileHandlerの既定値処理に従います。
 
-`variables.css`が既定のDARK共通トークン、`theme.css`の`.root.theme-light`がLIGHTの値です。背景、文字、境界、選択、hover、成功・警告・エラーを共通トークンから指定します。Minecraftデータの指定文字色やカラープレビューはテーマ色へ置き換えません。
+配色はAtlantaFX 3.0.0の`PrimerLight`・`PrimerDark`をユーザーエージェントスタイルシートとしてアプリ全体へ適用し、その上へ`theme.css`（`widgets.css`経由で共通CSS一式）をSceneごとに重ねます。`variables.css`の`.root.theme-light`・`.root.theme-dark`がWorkbench Calmの色トークン（面4段階`-c-bg`・`-c-surface`・`-c-surface-2`・`-c-surface-3`、境界、文字3段階、インディゴの強調色、成功・警告・エラーとその薄色、フォーカスの輪、画像下地、影）を定義し、AtlantaFXの`-color-*`と画面別CSSが参照する従来名（`-fx-text-color`・`-fx-bg-deep`など）をこのトークンへ割り当てます。Minecraftデータの指定文字色、カラープレビュー、ゲーム内表示を再現するプレビュー画像の黒背景はテーマ色へ置き換えません。
+
+文字は同梱のNoto Sans JP（Regular・Bold）を本文13pxで使い、`ThemeManager`の初回参照時に登録します。段階は`.title-1`（26px）、`.title-2`（20px）、`.title-3`（15px）、`.text-small`（12px）、`.text-caption`（11px）、`.text-rail`（10px）で、IDやコードは`.mono`でJavaFXの論理フォント`Monospaced`を使います。入力欄とボタンは高さ30px・角丸6px・枠1pxを基準とし、フォーカスは強調色の枠と外側3pxの半透明の輪（`-c-focus`）で示します。
 
 `Utility.createScene`とAlertの共通スタイルから`ThemeManager.apply`を呼び、表示時のWindow一覧で独自Stage・Dialog・Tooltipも適用します。Scene差替時も反映し、非表示になったWindowのScene監視は解除します。EXTENDED枠の標準ボタン配色にはHeaderBarのsystemColorSchemeを使用し、OS標準の形状・操作は維持します。
 

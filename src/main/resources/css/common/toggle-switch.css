@@ -4,19 +4,30 @@
  */
 
 .toggle-switch {
-    -fx-text-base-color: -fx-text-color;
+    -fx-text-base-color: -c-text;
     -fx-opacity: 1.0;
     -fx-font-size: 13px;
 }
 
 .toggle-switch .thumb-area {
-    -fx-background-color: -fx-line-emphasis-color;
+    -fx-background-color: -c-border;
+    -fx-background-radius: 999px;
 }
 
 .toggle-switch .thumb {
-    -fx-background-color: -fx-text-color;
+    -fx-background-color: #ffffff;
+    -fx-background-radius: 999px;
 }
 
 .toggle-switch:selected .thumb-area {
-    -fx-background-color: -fx-success-color;
+    -fx-background-color: -c-accent-solid;
+}
+
+.toggle-switch:focused .thumb-area {
+    -fx-background-color: -c-focus, -c-border;
+    -fx-background-insets: -3px, 0;
+}
+
+.toggle-switch:focused:selected .thumb-area {
+    -fx-background-color: -c-focus, -c-accent-solid;
 }

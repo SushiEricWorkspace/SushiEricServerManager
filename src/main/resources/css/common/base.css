@@ -1,10 +1,52 @@
 /*
  * base.css
- * 役割: Label、ScrollPane、TextFieldなど、画面全体で共通して使う基本部品の見た目を定義する。
+ * 役割: Label、ScrollPane、TabPaneなど画面全体で共通して使う基本部品と、文字サイズの段階を定義する。
  */
 
 .label {
-    -fx-text-fill: -fx-text-color;
+    -fx-text-fill: -c-text;
+}
+
+/* 文字サイズ: 表示26 / ページ見出し20 / ダイアログ見出し15 / 本文13 / 補助12 / 注記11 / レール10 */
+.title-1 {
+    -fx-font-size: 26px;
+    -fx-font-weight: bold;
+}
+
+.title-2 {
+    -fx-font-size: 20px;
+    -fx-font-weight: bold;
+}
+
+.title-3 {
+    -fx-font-size: 15px;
+    -fx-font-weight: bold;
+}
+
+.text-small {
+    -fx-font-size: 12px;
+}
+
+.text-caption {
+    -fx-font-size: 11px;
+    -fx-font-weight: normal;
+}
+
+.text-rail {
+    -fx-font-size: 10px;
+}
+
+.label.text-muted {
+    -fx-text-fill: -c-text-2;
+}
+
+.label.text-subtle {
+    -fx-text-fill: -c-text-3;
+}
+
+/* ID・コードはOSの論理等幅フォントで表示する */
+.mono {
+    -fx-font-family: "Monospaced";
 }
 
 .scroll-pane,
@@ -17,24 +59,17 @@
     -fx-padding: 0;
 }
 
-.text-field {
-    -fx-text-fill: -fx-text-color;
-    -fx-prompt-text-fill: -fx-text-muted-color;
-}
-
-.button:focused,
-.text-field:focused {
-    -fx-focus-color: transparent;
-    -fx-faint-focus-color: transparent;
+.tab-pane > .tab-header-area > .headers-region > .tab {
+    -fx-background-radius: 6px 6px 0 0;
 }
 
 .tab-pane .tab:hover {
-    -fx-background-color: -fx-hover-color;
+    -fx-background-color: -c-surface-3;
     -fx-border-color: transparent;
 }
 
 .tab-pane:focused .tab:selected {
-    -fx-background-color: -fx-hover-color;
+    -fx-background-color: -c-surface-3;
     -fx-focus-color: transparent;
     -fx-faint-focus-color: transparent;
 }
@@ -50,5 +85,5 @@
 }
 
 .common-root {
-    -fx-background-color: -fx-bg-deep;
+    -fx-background-color: -c-bg;
 }

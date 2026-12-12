@@ -22,7 +22,7 @@
 
 .editor-tree-view .tree-cell {
     -fx-background-color: transparent !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-text-fill: -c-text !important;
     -fx-border-color: transparent !important;
 }
 
@@ -34,19 +34,19 @@
 .editor-tree-view .tree-cell:filled:selected,
 .editor-tree-view .tree-cell:filled:focused,
 .editor-tree-view .tree-cell:filled:selected:focused {
-    -fx-background-color: -fx-selected-color !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-background-color: -c-accent-subtle !important;
+    -fx-text-fill: -c-text !important;
 }
 
 .editor-tree-view .tree-cell:filled:hover {
-    -fx-background-color: -fx-line-color !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-background-color: -c-surface-3 !important;
+    -fx-text-fill: -c-text !important;
 }
 
 .custom-tree-cell {
     -fx-padding: 8px 12px;
     -fx-background-color: transparent !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-text-fill: -c-text !important;
     -fx-border-color: transparent !important;
     -fx-indent: 16px;
 }
@@ -58,40 +58,40 @@
  * 背景はホバーと選択で使うため、線はborderの多重指定で描く。
  */
 .custom-tree-cell.tree-indent-1 {
-    -fx-border-color: -fx-line-emphasis-color !important;
+    -fx-border-color: -c-border !important;
     -fx-border-width: 0 0 0 1px !important;
     -fx-border-insets: 0 0 0 8px !important;
 }
 
 .custom-tree-cell.tree-indent-2 {
-    -fx-border-color: -fx-line-emphasis-color, -fx-line-emphasis-color !important;
+    -fx-border-color: -c-border, -c-border !important;
     -fx-border-width: 0 0 0 1px, 0 0 0 1px !important;
     -fx-border-insets: 0 0 0 8px, 0 0 0 24px !important;
 }
 
 .custom-tree-cell.tree-indent-3 {
-    -fx-border-color: -fx-line-emphasis-color, -fx-line-emphasis-color, -fx-line-emphasis-color !important;
+    -fx-border-color: -c-border, -c-border, -c-border !important;
     -fx-border-width: 0 0 0 1px, 0 0 0 1px, 0 0 0 1px !important;
     -fx-border-insets: 0 0 0 8px, 0 0 0 24px, 0 0 0 40px !important;
 }
 
 .custom-tree-cell.tree-indent-4 {
-    -fx-border-color: -fx-line-emphasis-color, -fx-line-emphasis-color, -fx-line-emphasis-color,
-        -fx-line-emphasis-color !important;
+    -fx-border-color: -c-border, -c-border, -c-border,
+        -c-border !important;
     -fx-border-width: 0 0 0 1px, 0 0 0 1px, 0 0 0 1px, 0 0 0 1px !important;
     -fx-border-insets: 0 0 0 8px, 0 0 0 24px, 0 0 0 40px, 0 0 0 56px !important;
 }
 
 .custom-tree-cell.tree-indent-5 {
-    -fx-border-color: -fx-line-emphasis-color, -fx-line-emphasis-color, -fx-line-emphasis-color,
-        -fx-line-emphasis-color, -fx-line-emphasis-color !important;
+    -fx-border-color: -c-border, -c-border, -c-border,
+        -c-border, -c-border !important;
     -fx-border-width: 0 0 0 1px, 0 0 0 1px, 0 0 0 1px, 0 0 0 1px, 0 0 0 1px !important;
     -fx-border-insets: 0 0 0 8px, 0 0 0 24px, 0 0 0 40px, 0 0 0 56px, 0 0 0 72px !important;
 }
 
 .custom-tree-cell.tree-indent-6 {
-    -fx-border-color: -fx-line-emphasis-color, -fx-line-emphasis-color, -fx-line-emphasis-color,
-        -fx-line-emphasis-color, -fx-line-emphasis-color, -fx-line-emphasis-color !important;
+    -fx-border-color: -c-border, -c-border, -c-border,
+        -c-border, -c-border, -c-border !important;
     -fx-border-width: 0 0 0 1px, 0 0 0 1px, 0 0 0 1px, 0 0 0 1px, 0 0 0 1px, 0 0 0 1px !important;
     -fx-border-insets: 0 0 0 8px, 0 0 0 24px, 0 0 0 40px, 0 0 0 56px, 0 0 0 72px, 0 0 0 88px !important;
 }
@@ -99,12 +99,12 @@
 .custom-tree-cell.folder-cell {
     -fx-font-weight: bold;
     -fx-font-size: 13px;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-text-fill: -c-text !important;
     -fx-background-color: rgba(255, 255, 255, 0.03) !important;
 }
 
 .custom-tree-cell.item-cell {
-    -fx-text-fill: -fx-text-color !important;
+    -fx-text-fill: -c-text !important;
     -fx-background-color: transparent !important;
 }
 
@@ -113,22 +113,22 @@
 .custom-tree-cell.folder-cell:hover,
 .item-cell:hover,
 .folder-cell:hover {
-    -fx-background-color: -fx-line-color !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-background-color: -c-surface-3 !important;
+    -fx-text-fill: -c-text !important;
 }
 
 .custom-tree-cell:selected,
 .custom-tree-cell:focused,
 .custom-tree-cell:selected:focused {
-    -fx-background-color: -fx-selected-color !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-background-color: -c-accent-subtle !important;
+    -fx-text-fill: -c-text !important;
 }
 
 .custom-tree-cell:selected:hover,
 .custom-tree-cell:focused:hover,
 .custom-tree-cell:selected:focused:hover {
-    -fx-background-color: -fx-line-color !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-background-color: -c-surface-3 !important;
+    -fx-text-fill: -c-text !important;
 }
 
 .editor-tree-view .tree-disclosure-node {
@@ -136,7 +136,7 @@
 }
 
 .editor-tree-view .tree-disclosure-node .arrow {
-    -fx-background-color: -fx-text-color !important;
+    -fx-background-color: -c-text-2 !important;
 }
 
 .editor-tree-view .scroll-bar,
@@ -146,36 +146,36 @@
 }
 
 .editor-tree-view .scroll-bar .thumb {
-    -fx-background-color: -fx-line-color !important;
+    -fx-background-color: -c-surface-3 !important;
     -fx-background-radius: 0;
 }
 
 .editor-tree-view .text-field,
 .editor-tree-view .combo-box,
 .editor-tree-view .text-area {
-    -fx-background-color: -fx-bg-shallow !important;
-    -fx-text-fill: -fx-text-color !important;
-    -fx-border-color: -fx-line-color !important;
+    -fx-background-color: -c-surface !important;
+    -fx-text-fill: -c-text !important;
+    -fx-border-color: -c-border !important;
     -fx-border-width: 1px;
-    -fx-border-radius: 0;
-    -fx-background-radius: 0;
+    -fx-border-radius: 6px;
+    -fx-background-radius: 6px;
 }
 
 .editor-tree-view .text-field:focused,
 .editor-tree-view .combo-box:focused,
 .editor-tree-view .text-area:focused {
-    -fx-border-color: -fx-accent-color !important;
-    -fx-background-color: -fx-bg-shallow !important;
+    -fx-border-color: -c-accent !important;
+    -fx-background-color: -c-surface !important;
 }
 
 .editor-tree-view .text-area .content,
 .editor-tree-view .text-area:focused .content {
-    -fx-background-color: -fx-bg-shallow !important;
+    -fx-background-color: -c-surface !important;
 }
 
 .editor-tree-view .combo-box .list-cell {
     -fx-background-color: transparent !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-text-fill: -c-text !important;
     -fx-padding: 4px 0px 4px 10px;
 }
 
@@ -184,17 +184,17 @@
 }
 
 .editor-tree-view .combo-box .arrow {
-    -fx-background-color: -fx-text-color !important;
+    -fx-background-color: -c-text-2 !important;
 }
 
 /* アイテム選択モーダルでは選択行を灰色で明示する。 */
 .editor-tree-view.item-selection-tree-view {
-    -fx-background-color: -fx-bg-deep !important;
-    -fx-control-inner-background: -fx-bg-deep !important;
+    -fx-background-color: -c-bg !important;
+    -fx-control-inner-background: -c-bg !important;
 }
 
 .editor-tree-view.item-selection-tree-view .tree-cell:filled:selected,
 .editor-tree-view.item-selection-tree-view .tree-cell:filled:selected:focused {
-    -fx-background-color: -fx-selected-color !important;
-    -fx-text-fill: -fx-text-color !important;
+    -fx-background-color: -c-accent-subtle !important;
+    -fx-text-fill: -c-text !important;
 }

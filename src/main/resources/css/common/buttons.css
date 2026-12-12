@@ -1,45 +1,110 @@
 /*
  * buttons.css
- * 役割: Buttonの共通見た目と、成功・削除・主要操作・キャンセル系ボタンの色を定義する。
+ * 役割: Button・MenuButton・ToggleButtonの共通見た目と、成功・削除・主要操作・キャンセル系ボタンの色を定義する。
  */
 
-.button {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-text-fill: -fx-text-color;
-    -fx-font-size: 14px;
+.button,
+.menu-button,
+.toggle-button {
+    -fx-background-color: -c-surface;
+    -fx-background-insets: 0;
+    -fx-background-radius: 6px;
+    -fx-text-fill: -c-text;
+    -fx-font-size: 13px;
     -fx-font-weight: normal;
-    -fx-min-height: 36px;
-    -fx-padding: 7 14 7 14;
-    -fx-background-radius: 0;
-    -fx-border-color: -fx-line-color;
+    -fx-min-height: 30px;
+    -fx-padding: 4px 12px;
+    -fx-border-color: -c-border;
     -fx-border-width: 1px;
-    -fx-border-radius: 0;
+    -fx-border-radius: 6px;
     -fx-cursor: hand;
 }
 
 .button:hover,
 .menu-button:hover,
 .toggle-button:hover {
-    -fx-background-color: -fx-hover-color;
-    -fx-border-color: transparent;
+    -fx-background-color: -c-surface-3;
 }
 
-.button:pressed {
-    -fx-background-color: -fx-selected-color;
+.button:pressed,
+.menu-button:showing,
+.toggle-button:selected {
+    -fx-background-color: -c-accent-subtle;
 }
 
+.toggle-button:selected {
+    -fx-text-fill: -c-accent-text;
+    -fx-border-color: -c-accent-border;
+}
+
+/* フォーカスは強調色の枠と外側3pxの輪で示す */
 .button:focused,
 .menu-button:focused,
 .toggle-button:focused {
-    -fx-background-color: -fx-hover-color;
-    -fx-border-color: transparent;
-    -fx-underline: true;
+    -fx-background-color: -c-focus, -c-surface;
+    -fx-background-insets: -3px, 0;
+    -fx-background-radius: 9px, 6px;
+    -fx-border-color: -c-accent;
     -fx-focus-color: transparent;
     -fx-faint-focus-color: transparent;
 }
 
+.button:focused:hover,
+.menu-button:focused:hover,
+.toggle-button:focused:hover {
+    -fx-background-color: -c-focus, -c-surface-3;
+}
+
+.toggle-button:focused:selected {
+    -fx-background-color: -c-focus, -c-accent-subtle;
+}
+
+/* AtlantaFXのMenuButtonは文字と矢印の側に余白を持つため、外側の余白を重ねない */
+.menu-button {
+    -fx-padding: 0;
+}
+
+.menu-button > .label {
+    -fx-padding: 4px 4px 4px 8px;
+}
+
+.menu-button > .arrow-button {
+    -fx-padding: 4px 6px 4px 0;
+}
+
+/* MenuBarのメニューはMenuButtonだが、ボタンの枠・高さ・矢印を付けない */
+.menu-bar > .container {
+    -fx-padding: 0;
+}
+
+.menu-bar .menu-button,
+.menu-bar .menu-button:focused {
+    -fx-background-color: transparent;
+    -fx-background-insets: 0;
+    -fx-border-width: 0;
+    -fx-min-height: 0;
+    -fx-padding: 4px 8px;
+    -fx-font-size: 12px;
+}
+
+.menu-bar .menu-button > .label {
+    -fx-padding: 0;
+}
+
+.menu-bar .menu-button > .arrow-button,
+.menu-bar .menu-button > .arrow-button > .arrow {
+    -fx-padding: 0;
+    -fx-min-width: 0;
+}
+
+.menu-bar .menu-button:hover,
+.menu-bar .menu-button:showing {
+    -fx-background-color: -c-surface-3;
+}
+
+/* Noto Sans JPの「×」は全角幅のため、横の余白を取ると28px幅に収まらない */
 .button.workspace-close-button {
-    -fx-padding: 0 5px;
+    -fx-padding: 0;
     -fx-min-width: 28px;
     -fx-pref-width: 28px;
     -fx-max-width: 28px;
@@ -51,69 +116,74 @@
     -fx-border-color: transparent;
 }
 
-.button.workspace-close-button:hover,
+.button.workspace-close-button:hover {
+    -fx-background-color: -c-surface-3;
+}
+
 .button.workspace-close-button:focused {
-    -fx-background-color: -fx-hover-color;
+    -fx-background-color: -c-focus, -c-surface-3;
+    -fx-border-color: -c-accent;
 }
 
 .button.workspace-close-button:pressed {
-    -fx-background-color: -fx-selected-color;
+    -fx-background-color: -c-accent-subtle;
 }
 
-.button:disabled {
+.button:disabled,
+.menu-button:disabled,
+.toggle-button:disabled {
     -fx-opacity: 0.58;
     -fx-cursor: default;
 }
 
 /*
  * 意味付きボタンは全面を塗らず、文字色と境界線で種別を示す。
- * hoverは背景色、キーボードフォーカスは下線で示す。
  */
 .btn-primary,
 .btn-success,
 .btn-danger {
-    -fx-background-color: -fx-bg-shallow;
+    -fx-background-color: -c-surface;
     -fx-border-width: 1px;
 }
 
 .btn-primary {
-    -fx-text-fill: -fx-accent-color;
-    -fx-border-color: derive(-fx-accent-color, -35%);
+    -fx-text-fill: -c-accent-text;
+    -fx-border-color: -c-accent-border;
 }
 
 .btn-success {
-    -fx-text-fill: -fx-success-color;
-    -fx-border-color: derive(-fx-success-color, -35%);
+    -fx-text-fill: -c-success;
+    -fx-border-color: derive(-c-success, -35%);
 }
 
 .btn-danger {
-    -fx-text-fill: -fx-danger-color;
-    -fx-border-color: derive(-fx-danger-color, -30%);
+    -fx-text-fill: -c-danger;
+    -fx-border-color: derive(-c-danger, -30%);
 }
 
 .btn-primary:pressed,
 .btn-success:pressed,
 .btn-danger:pressed {
-    -fx-background-color: -fx-selected-color;
+    -fx-background-color: -c-accent-subtle;
 }
 
 .btn-cancel {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-text-fill: -fx-text-muted-color;
-    -fx-border-color: -fx-line-color;
+    -fx-background-color: -c-surface;
+    -fx-text-fill: -c-text-2;
+    -fx-border-color: -c-border;
     -fx-border-width: 1px;
 }
 
 .btn-secondary {
-    -fx-background-color: -fx-bg-elevated;
-    -fx-text-fill: -fx-text-color;
+    -fx-background-color: -c-surface-2;
+    -fx-text-fill: -c-text;
 }
 
 .btn-secondary:hover {
-    -fx-background-color: -fx-hover-color;
+    -fx-background-color: -c-surface-3;
 }
 
 .sidebar-validation-status {
     -fx-font-size: 11px;
-    -fx-text-fill: -fx-warning-color;
+    -fx-text-fill: -c-warning;
 }

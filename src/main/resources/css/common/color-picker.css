@@ -5,49 +5,51 @@
 
 .color-picker,
 .color-picker.button {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-text-fill: -fx-text-color;
-    -fx-border-color: -fx-line-color;
+    -fx-background-color: -c-surface;
+    -fx-text-fill: -c-text;
+    -fx-border-color: -c-border;
     -fx-border-width: 1px;
-    -fx-border-radius: 0;
-    -fx-background-radius: 0;
+    -fx-border-radius: 6px;
+    -fx-background-radius: 6px;
 }
 
 .color-picker .label {
-    -fx-text-fill: -fx-text-color;
+    -fx-text-fill: -c-text;
 }
 
 .color-picker .arrow-button {
-    -fx-background-color: -fx-bg-deep;
-    -fx-background-radius: 0;
+    -fx-background-color: transparent;
+    -fx-background-radius: 0 5px 5px 0;
 }
 
 .color-picker .arrow {
-    -fx-background-color: -fx-text-color;
+    -fx-background-color: -c-text-2;
 }
 
 .color-palette {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-border-color: -fx-line-color;
+    -fx-background-color: -c-surface;
+    -fx-background-radius: 8px;
+    -fx-border-color: -c-border-subtle;
     -fx-border-width: 1px;
+    -fx-border-radius: 8px;
 }
 
 .color-palette .label {
-    -fx-text-fill: -fx-text-color;
+    -fx-text-fill: -c-text;
 }
 
 .color-palette .hyperlink {
-    -fx-text-fill: -fx-accent-color;
+    -fx-text-fill: -c-accent-text;
 }
 
 .color-palette .separator .line {
-    -fx-border-color: -fx-line-color;
+    -fx-border-color: -c-border-subtle;
 }
 
 .color-palette .color-picker-grid {
-    -fx-background-color: -fx-bg-shallow;
+    -fx-background-color: -c-surface;
 }
 
 .color-palette .custom-color-dialog {
-    -fx-background-color: -fx-bg-deep;
+    -fx-background-color: -c-bg;
 }

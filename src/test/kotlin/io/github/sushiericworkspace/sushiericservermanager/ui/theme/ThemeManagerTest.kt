@@ -20,6 +20,8 @@ import javafx.scene.input.ScrollEvent
 import javafx.scene.layout.HeaderBar
 import javafx.scene.layout.VBox
 import javafx.scene.paint.Color
+import javafx.scene.text.Font
+import javafx.scene.text.Text
 import javafx.stage.Stage
 import javafx.stage.StageStyle
 import io.github.sushiericworkspace.sushiericservermanager.app.ApplicationFlow
@@ -32,21 +34,19 @@ import kotlin.test.*
 
 class ThemeManagerTest {
     @Test
-    fun `両テーマでhoverの枠を消しフォーカスは下線で示す`() {
+    fun `両テーマでhoverは面の色を変えフォーカスは強調色の枠と外側の輪で示す`() {
         startFx()
         val originalTheme = fx { ThemeManager.current }
         val previous = AppSettingsManager.load()
         val close = fx { Button("×").apply { styleClass.add("workspace-close-button") } }
         val danger = fx { Button("削除").apply { styleClass.add("btn-danger") } }
-        val menu = fx { MenuButton("操作").apply { styleClass.add("editor-menu-button") } }
-        val toggle = fx { ToggleButton("切替").apply { isSelected = true } }
+        val menu = fx { MenuButton("操作") }
+        val toggle = fx { ToggleButton("切替") }
         val tabs = fx { TabPane(Tab("履歴", Label("内容"))).apply { tabClosingPolicy = TabPane.TabClosingPolicy.UNAVAILABLE } }
         val stage = fx {
             Stage().apply {
                 scene = Utility.createScene(AppScreen.WIDGETS_ONLY, 420.0, 240.0,
-                    customRoot = VBox(close, danger, menu, toggle, tabs).apply { styleClass.add("money-history-root") })
-                scene.stylesheets.add(javaClass.getResource("/css/moneyhistory/money-history.css")!!.toExternalForm())
-                scene.stylesheets.add(javaClass.getResource("/css/main/base.css")!!.toExternalForm())
+                    customRoot = VBox(8.0, close, danger, menu, toggle, tabs))
                 show()
             }
         }
@@ -60,24 +60,23 @@ class ThemeManagerTest {
                 for (node in listOf(close, danger, menu, toggle, tab)) {
                     node.pseudoClassStateChanged(hover, true)
                     root.applyCss()
-                    assertTrue(node.border.strokes.all { stroke ->
-                        listOf(stroke.topStroke, stroke.rightStroke, stroke.bottomStroke, stroke.leftStroke)
-                            .all { it == Color.TRANSPARENT }
-                    }, "hoverに枠が残っています: ${node.styleClass} / $theme")
-                    assertEquals(if (theme == AppTheme.LIGHT) Color.web("#e0e5eb") else Color.web("#26282a"),
-                        node.background.fills.last().fill)
+                    assertEquals(token(theme, "#e8eaee", "#292b31"), node.background.fills.last().fill, "${node.styleClass} / $theme")
                     node.pseudoClassStateChanged(hover, false)
                 }
+                root.applyCss()
+                assertEquals(6.0, menu.background.fills.last().radii.topLeftHorizontalRadius)
+                assertEquals(token(theme, "#d2d5dc", "#383b42"), menu.border.strokes.last().topStroke)
                 close.requestFocus()
                 root.applyCss()
-                assertTrue(close.isUnderline)
+                assertFocusRing(close, theme)
                 assertEquals(28.0, close.width)
                 assertEquals(18.0, close.font.size)
-                for (button in listOf(menu, toggle)) {
+                assertEquals("×", (close.lookup(".text") as Text).text)
+                for (button in listOf(danger, menu, toggle)) {
                     button.requestFocus()
                     root.applyCss()
-                    assertTrue(button.isUnderline)
-                    assertTrue(button.border.strokes.all { it.topStroke == Color.TRANSPARENT })
+                    assertFocusRing(button, theme)
+                    assertFalse(button.isUnderline)
                 }
                 tabs.requestFocus()
                 root.applyCss()
@@ -108,7 +107,7 @@ class ThemeManagerTest {
             for (theme in listOf(AppTheme.LIGHT, AppTheme.DARK)) {
                 fx {
                     assertTrue(ThemeManager.select(theme))
-                    val text = if (theme == AppTheme.LIGHT) Color.web("#25282c") else Color.WHITE
+                    val text = token(theme, "#1c1f24", "#e6e8ec")
                     listOf(owner.scene, alert.dialogPane.scene, tooltip.scene).forEach { scene ->
                         scene.root.applyCss(); scene.root.layout()
                         assertTrue(scene.root.styleClass.contains("theme-${theme.name.lowercase()}"))
@@ -120,8 +119,8 @@ class ThemeManagerTest {
                     assertEquals(if (theme == AppTheme.LIGHT) ColorScheme.LIGHT else ColorScheme.DARK, HeaderBar.getSystemColorScheme(owner))
                     button.pseudoClassStateChanged(PseudoClass.getPseudoClass("hover"), true)
                     owner.scene.root.applyCss()
-                    assertEquals(if (theme == AppTheme.LIGHT) Color.web("#e0e5eb") else Color.web("#26282a"), button.background.fills.last().fill)
-                    assertEquals(0.0, button.background.fills.last().radii.topLeftHorizontalRadius)
+                    assertEquals(token(theme, "#e8eaee", "#292b31"), button.background.fills.last().fill)
+                    assertEquals(6.0, button.background.fills.last().radii.topLeftHorizontalRadius)
                     assertEquals(theme, AppSettingsManager.load().theme)
                 }
             }
@@ -196,7 +195,7 @@ class ThemeManagerTest {
             await {
                 val viewport = pane.lookup(".viewport")
                 val visible = viewport.localToScene(viewport.layoutBounds)
-                val target = fields.last().localToScene(fields.last().boundsInLocal)
+                val target = fields.last().localToScene(fields.last().layoutBounds)
                 pane.vvalue > 0.0 && target.minY >= visible.minY - 1 && target.maxY <= visible.maxY + 1
             }
         } finally { fx { stage.close() } }
@@ -217,7 +216,7 @@ class ThemeManagerTest {
                 assertFalse(stage.isFocused)
                 assertFalse(checkBox.isFocused)
                 val box = checkBox.lookup(".box") as javafx.scene.layout.Region
-                assertEquals(1.0, box.border.strokes.last().widths.top)
+                assertEquals(1, box.background.fills.size)
                 stage.show()
             }
             await(diagnostic = {
@@ -226,8 +225,7 @@ class ThemeManagerTest {
             }) { stage.isFocused && checkBox.isFocused }
             fx {
                 stage.scene.root.applyCss()
-                val box = checkBox.lookup(".box") as javafx.scene.layout.Region
-                assertEquals(2.0, box.border.strokes.last().widths.top)
+                assertFocusRing(checkBox.lookup(".box") as javafx.scene.layout.Region, ThemeManager.current)
             }
         } finally { fx { stage.close() } }
     }
@@ -258,23 +256,16 @@ class ThemeManagerTest {
                     scene.root.applyCss()
                     assertSame(checkBox, scene.focusOwner)
                     assertFalse(checkBox.isSelected)
-                    val accent = if (theme == AppTheme.LIGHT) Color.web("#1762a2") else Color.web("#4a8cc7")
-                    val box = checkBox.lookup(".box") as javafx.scene.layout.Region
-                    assertEquals(accent, box.border.strokes.last().topStroke)
-                    assertEquals(2.0, box.border.strokes.last().widths.top)
+                    assertFocusRing(checkBox.lookup(".box") as javafx.scene.layout.Region, theme)
                     checkBox.fireEvent(KeyEvent(KeyEvent.KEY_PRESSED, "", "", KeyCode.TAB, false, false, false, false))
                 }
                 await { alert.dialogPane.scene.window.isFocused && button.isFocused }
                 fx {
                     alert.dialogPane.scene.root.applyCss()
                     assertSame(button, alert.dialogPane.scene.focusOwner)
-                    assertTrue(button.isUnderline)
-                    assertTrue(button.border.strokes.all { stroke ->
-                        listOf(stroke.topStroke, stroke.rightStroke, stroke.bottomStroke, stroke.leftStroke)
-                            .all { it == Color.TRANSPARENT }
-                    })
-                    assertEquals(if (theme == AppTheme.LIGHT) Color.web("#e0e5eb") else Color.web("#26282a"),
-                        button.background.fills.last().fill)
+                    assertFalse(button.isUnderline)
+                    assertFocusRing(button, theme)
+                    assertEquals(token(theme, "#ffffff", "#1b1c20"), button.background.fills.last().fill)
                 }
             }
         } finally { fx { alert.close(); ThemeManager.select(originalTheme); AppSettingsManager.save(previous) } }
@@ -303,7 +294,7 @@ class ThemeManagerTest {
                     tree.applyCss(); tree.layout()
                     val selected = tree.lookupAll(".tree-cell").filterIsInstance<TreeCell<*>>().first { it.index == 1 }
                     assertTrue(selected.isSelected)
-                    assertEquals(if (theme == AppTheme.LIGHT) Color.web("#d8e6f4") else Color.web("#2f3235"), selected.background.fills.last().fill)
+                    assertEquals(token(theme, "#eef0fd", "#252a4d"), selected.background.fills.last().fill)
                 }
             }
         } finally { fx { stage.close(); ThemeManager.select(originalTheme); AppSettingsManager.save(previous) } }
@@ -320,7 +311,7 @@ class ThemeManagerTest {
                 val stage = Stage()
                 try {
                     ApplicationFlow.showPreparing(stage, "オフラインデータを確認しています...")
-                    val expected = Color.web(if (theme == AppTheme.LIGHT) "#f7f7f7" else "#121314")
+                    val expected = token(theme, "#f6f7f9", "#141518")
                     assertEquals(expected, stage.scene.fill)
                     assertEquals(expected, (stage.scene.root as javafx.scene.layout.Region).background.fills.last().fill)
                     stage.show()
@@ -330,6 +321,36 @@ class ThemeManagerTest {
                 } finally { stage.close() }
             }
         } finally { fx { ThemeManager.select(originalTheme); AppSettingsManager.save(previous) } }
+    }
+
+    @Test
+    fun `同梱書体と論理等幅書体を文字サイズの段階へ適用する`() {
+        startFx()
+        val body = fx { Label("本文") }
+        val title = fx { Label("見出し").apply { styleClass.add("title-2") } }
+        val code = fx { Label("items.sample_sword").apply { styleClass.add("mono") } }
+        val stage = fx { Stage().apply { scene = Utility.createScene(AppScreen.WIDGETS_ONLY, customRoot = VBox(body, title, code)); show() } }
+        try {
+            fx {
+                stage.scene.root.applyCss()
+                assertEquals("Noto Sans JP", body.font.family)
+                assertEquals(13.0, body.font.size)
+                assertEquals("Noto Sans JP", title.font.family)
+                assertEquals("Bold", title.font.style)
+                assertEquals(20.0, title.font.size)
+                assertEquals(Font.font("Monospaced", 13.0).family, code.font.family)
+            }
+        } finally { fx { stage.close() } }
+    }
+
+    private fun token(theme: AppTheme, light: String, dark: String): Color = Color.web(if (theme == AppTheme.LIGHT) light else dark)
+
+    /** 強調色の枠と、外側へ3px広げた半透明の輪が描かれていることを確認します。 */
+    private fun assertFocusRing(region: javafx.scene.layout.Region, theme: AppTheme) {
+        val ring = region.background.fills.first()
+        assertEquals(token(theme, "rgba(76,91,212,0.28)", "rgba(139,151,255,0.32)"), ring.fill, region.styleClass.toString())
+        assertEquals(-3.0, ring.insets.top)
+        assertEquals(token(theme, "#4c5bd4", "#8b97ff"), region.border.strokes.last().topStroke, region.styleClass.toString())
     }
 
     private fun await(diagnostic: (() -> String)? = null, condition: () -> Boolean) {

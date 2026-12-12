@@ -1,39 +1,45 @@
 /*
  * inputs.css
  * 役割: TextField、TextArea、ComboBox、Spinnerなど入力系コントロールの見た目を定義する。
+ * 高さ30px・角丸6px・枠1pxを基準とし、フォーカスは強調色の枠と外側3pxの輪で示す。
  */
 
-.text-area {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-text-fill: -fx-text-color;
-    -fx-border-color: -fx-line-color;
+.text-field,
+.text-area,
+.combo-box,
+.combo-box-base,
+.spinner {
+    -fx-background-color: -c-surface;
+    -fx-background-insets: 0;
+    -fx-background-radius: 6px;
+    -fx-text-fill: -c-text;
+    -fx-prompt-text-fill: -c-text-3;
+    -fx-highlight-fill: -c-accent-subtle;
+    -fx-highlight-text-fill: -c-text;
+    -fx-font-size: 13px;
+    -fx-border-color: -c-border;
     -fx-border-width: 1px;
-    -fx-border-radius: 0;
-    -fx-background-radius: 0;
-    -fx-padding: 6px;
-}
-
-.text-area .content {
-    -fx-background-color: -fx-bg-shallow;
+    -fx-border-radius: 6px;
 }
 
 .text-field,
 .combo-box,
 .combo-box-base,
 .spinner {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-text-fill: -fx-text-color;
-    -fx-font-size: 14px;
-    -fx-min-height: 36px;
-    -fx-border-color: -fx-line-color;
-    -fx-border-width: 1px;
-    -fx-border-radius: 0;
-    -fx-background-radius: 0;
+    -fx-min-height: 30px;
 }
 
 .text-field {
-    -fx-padding: 7px 10px;
-    -fx-prompt-text-fill: -fx-text-muted-color;
+    -fx-padding: 5px 10px;
+}
+
+.text-area {
+    -fx-padding: 4px;
+}
+
+.text-area .content {
+    -fx-background-color: -c-surface;
+    -fx-background-radius: 6px;
 }
 
 .combo-box {
@@ -41,90 +47,144 @@
 }
 
 .text-field:focused,
-.combo-box:focused,
 .text-area:focused,
+.combo-box:focused,
+.combo-box-base:focused,
 .spinner:focused {
-    -fx-border-color: -fx-accent-color;
-    -fx-border-width: 1px;
-    -fx-background-color: -fx-bg-shallow;
+    -fx-background-color: -c-focus, -c-surface;
+    -fx-background-insets: -3px, 0;
+    -fx-background-radius: 9px, 6px;
+    -fx-border-color: -c-accent;
+    -fx-prompt-text-fill: -c-text-3;
     -fx-focus-color: transparent;
     -fx-faint-focus-color: transparent;
 }
 
 .text-field:disabled,
-.combo-box:disabled,
 .text-area:disabled,
+.combo-box:disabled,
+.combo-box-base:disabled,
 .spinner:disabled {
     -fx-opacity: 0.58;
 }
 
-.spinner .text-field {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-text-fill: -fx-text-color;
-    -fx-prompt-text-fill: -fx-text-muted-color;
-    -fx-background-radius: 0;
+.spinner .text-field,
+.spinner .text-field:focused {
+    -fx-background-color: transparent;
+    -fx-background-insets: 0;
     -fx-border-width: 0;
 }
 
 .spinner .increment-arrow-button,
 .spinner .decrement-arrow-button {
-    -fx-background-color: -fx-bg-deep;
+    -fx-background-color: -c-surface-2;
     -fx-background-radius: 0;
     -fx-border-width: 0;
+}
+
+.spinner .increment-arrow-button {
+    -fx-background-radius: 0 5px 0 0;
+}
+
+.spinner .decrement-arrow-button {
+    -fx-background-radius: 0 0 5px 0;
 }
 
 .spinner .increment-arrow-button:hover,
 .spinner .decrement-arrow-button:hover,
 .spinner .increment-arrow-button:pressed,
 .spinner .decrement-arrow-button:pressed {
-    -fx-background-color: derive(-fx-bg-deep, -15%);
+    -fx-background-color: -c-surface-3;
 }
 
 .spinner .increment-arrow,
 .spinner .decrement-arrow {
-    -fx-background-color: -fx-text-color;
+    -fx-background-color: -c-text-2;
 }
 
 .combo-box .list-cell {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-text-fill: -fx-text-color;
+    -fx-background-color: transparent;
+    -fx-text-fill: -c-text;
 }
 
 .combo-box .arrow-button {
-    -fx-background-color: -fx-bg-deep;
-    -fx-background-radius: 0;
+    -fx-background-color: transparent;
+    -fx-background-radius: 0 5px 5px 0;
 }
 
 .combo-box .arrow-button:hover,
 .combo-box .arrow-button:pressed {
-    -fx-background-color: derive(-fx-bg-deep, -15%);
+    -fx-background-color: -c-surface-3;
 }
 
 .combo-box .arrow {
-    -fx-background-color: -fx-text-color;
+    -fx-background-color: -c-text-2;
 }
 
 .combo-box-popup .list-view {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-border-color: -fx-line-color;
+    -fx-background-color: -c-surface;
+    -fx-background-radius: 8px;
+    -fx-border-color: -c-border-subtle;
     -fx-border-width: 1px;
+    -fx-border-radius: 8px;
+    -fx-padding: 4px;
+    -fx-effect: dropshadow(gaussian, -c-shadow, 16, 0, 0, 4);
 }
 
 .combo-box-popup .list-view .virtual-flow,
 .combo-box-popup .list-view .virtual-flow .clipped-container,
 .combo-box-popup .list-view .virtual-flow .sheet {
-    -fx-background-color: -fx-bg-shallow;
+    -fx-background-color: -c-surface;
 }
 
 .combo-box-popup .list-view .list-cell {
-    -fx-background-color: -fx-bg-shallow;
-    -fx-text-fill: -fx-text-color;
-    -fx-padding: 6px 0px 6px 10px;
+    -fx-background-color: transparent;
+    -fx-background-radius: 5px;
+    -fx-text-fill: -c-text;
+    -fx-padding: 6px 10px;
 }
 
 .combo-box-popup .list-view .list-cell:hover,
 .combo-box-popup .list-view .list-cell:selected,
 .combo-box-popup .list-view .list-cell:focused {
-    -fx-background-color: -fx-line-color;
-    -fx-text-fill: -fx-text-color;
+    -fx-background-color: -c-accent-subtle;
+    -fx-text-fill: -c-text;
+}
+
+/* 一覧・表は選択行を薄い強調色で示す。AtlantaFXの常設枠は表示域を縮めるため付けない */
+.list-view,
+.tree-view,
+.table-view,
+.tree-table-view {
+    -color-cell-bg: -c-surface;
+    -color-cell-fg: -c-text;
+    -color-cell-bg-odd: -c-surface;
+    -color-cell-bg-selected: -c-accent-subtle;
+    -color-cell-fg-selected: -c-text;
+    -color-cell-bg-selected-focused: -c-accent-subtle;
+    -color-cell-fg-selected-focused: -c-text;
+    -color-cell-border: -c-border-subtle;
+    -fx-background-radius: 6px;
+    -fx-border-radius: 6px;
+    -fx-border-width: 0;
+}
+
+/* 行と見出しはAtlantaFXの高密度表示（dense）と同じ寸法にそろえる */
+.list-view .list-cell,
+.table-view .table-row-cell,
+.tree-table-view .tree-table-row-cell {
+    -fx-cell-size: 2em;
+}
+
+.table-view > .column-header-background .column-header,
+.tree-table-view > .column-header-background .column-header {
+    -fx-size: 28px;
+}
+
+.list-view:focused,
+.tree-view:focused,
+.table-view:focused,
+.tree-table-view:focused {
+    -fx-border-color: -c-accent;
+    -fx-border-width: 1px;
 }

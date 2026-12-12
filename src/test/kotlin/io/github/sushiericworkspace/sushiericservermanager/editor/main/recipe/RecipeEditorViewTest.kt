@@ -155,7 +155,7 @@ class RecipeEditorViewTest {
             val textColor = assertIs<Color>(cell.textFill)
             assertTrue(textColor.red > 0.8 && textColor.green > 0.8 && textColor.blue > 0.8)
             val selectionColor = assertIs<Color>(cell.background.fills.last().fill)
-            assertEquals(Color.web("#2f3235"), selectionColor)
+            assertEquals(Color.web("#252a4d"), selectionColor)
             val weapons = tree.root.children.single()
             assertEquals("weapons", weapons.value.name)
             val swords = weapons.children.single()
