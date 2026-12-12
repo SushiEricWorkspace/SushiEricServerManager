@@ -183,7 +183,7 @@ internal class RecipeEditorLogic(main: MainController, service: EditorDataServic
             HBox(10.0, achievementSelector, addAchievement).apply { alignment = Pos.CENTER_LEFT }, achievements,
             refreshButton, warnings
         ).apply { padding = Insets(20.0); minWidth = Region.USE_PREF_SIZE }
-        val scroll = ScrollPane(form).apply { isFitToWidth = true; minWidth = 240.0; minHeight = 0.0; styleClass.add("editor-form-scroll") }
+        val scroll = ScrollPane(form).apply { isFitToWidth = true; minWidth = 260.0; minHeight = 0.0; styleClass.add("editor-form-scroll") }
         main.mainContentContainer.children.setAll(HBox(16.0, scroll, recipeBoard.palette).apply {
             minHeight = 0.0; maxWidth = Double.MAX_VALUE
             HBox.setHgrow(scroll, Priority.ALWAYS)
