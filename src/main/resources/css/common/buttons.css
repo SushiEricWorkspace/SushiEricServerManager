@@ -1,6 +1,7 @@
 /*
  * buttons.css
- * 役割: Button・MenuButton・ToggleButtonの共通見た目と、成功・削除・主要操作・キャンセル系ボタンの色を定義する。
+ * 役割: Button・MenuButton・ToggleButtonの共通見た目と、寸法（.btn / .btn-lg / .btn-sm）、
+ * 主・控えめ・成功・危険・キャンセル系ボタンの色を定義する。
  */
 
 .button,
@@ -136,19 +137,141 @@
     -fx-cursor: default;
 }
 
-/*
- * 意味付きボタンは全面を塗らず、文字色と境界線で種別を示す。
- */
-.btn-primary,
+/* 寸法: 通常28px（ツールバー）・大38px・小24px。.btnを付けない.buttonは入力欄と同じ30px */
+.btn {
+    -fx-min-height: 28px;
+    -fx-pref-height: 28px;
+    -fx-max-height: 28px;
+    -fx-padding: 0 10px;
+    -fx-graphic-text-gap: 6px;
+}
+
+.btn-lg {
+    -fx-min-height: 38px;
+    -fx-pref-height: 38px;
+    -fx-max-height: 38px;
+    -fx-padding: 0 16px;
+    -fx-font-size: 14px;
+    -fx-background-radius: 8px;
+    -fx-border-radius: 8px;
+}
+
+.btn-lg:focused {
+    -fx-background-radius: 11px, 8px;
+}
+
+.btn-sm {
+    -fx-min-height: 24px;
+    -fx-pref-height: 24px;
+    -fx-max-height: 24px;
+    -fx-padding: 0 8px;
+    -fx-font-size: 12px;
+}
+
+/* 図柄だけのボタンは正方形にする */
+.icon-only.btn {
+    -fx-min-width: 28px;
+    -fx-padding: 0;
+}
+
+.icon-only.btn-sm {
+    -fx-min-width: 24px;
+    -fx-padding: 0;
+}
+
+/* 図柄は置かれたボタンの文字色に合わせる */
+.button .ikonli-font-icon,
+.menu-button .ikonli-font-icon,
+.toggle-button .ikonli-font-icon {
+    -fx-icon-color: -c-text;
+}
+
+/* 主ボタン: 強調色で塗り、白文字 */
+.btn-primary {
+    -fx-background-color: -c-accent-solid;
+    -fx-text-fill: #ffffff;
+    -fx-border-color: transparent;
+}
+
+.btn-primary:hover {
+    -fx-background-color: derive(-c-accent-solid, -10%);
+}
+
+.btn-primary:pressed {
+    -fx-background-color: derive(-c-accent-solid, -20%);
+}
+
+.btn-primary:focused {
+    -fx-background-color: -c-focus, -c-accent-solid;
+    -fx-border-color: -c-accent;
+}
+
+.btn-primary:focused:hover {
+    -fx-background-color: -c-focus, derive(-c-accent-solid, -10%);
+}
+
+/* 危険ボタン（塗り）: 取り消せない操作の確定に使う */
+.btn-danger-solid {
+    -fx-background-color: -c-danger;
+    -fx-text-fill: #ffffff;
+    -fx-border-color: transparent;
+}
+
+.btn-danger-solid:hover {
+    -fx-background-color: derive(-c-danger, -10%);
+}
+
+.btn-danger-solid:pressed {
+    -fx-background-color: derive(-c-danger, -20%);
+}
+
+.btn-danger-solid:focused {
+    -fx-background-color: -c-focus, -c-danger;
+    -fx-border-color: -c-danger;
+}
+
+.btn-danger-solid:focused:hover {
+    -fx-background-color: -c-focus, derive(-c-danger, -10%);
+}
+
+.btn-primary .ikonli-font-icon,
+.btn-danger-solid .ikonli-font-icon {
+    -fx-icon-color: #ffffff;
+}
+
+/* 控えめボタン: 枠と下地を出さず、hoverで面を出す */
+.btn-ghost {
+    -fx-background-color: transparent;
+    -fx-border-color: transparent;
+    -fx-text-fill: -c-text-2;
+}
+
+.btn-ghost:hover {
+    -fx-background-color: -c-surface-3;
+}
+
+.btn-ghost:pressed {
+    -fx-background-color: -c-accent-subtle;
+}
+
+.btn-ghost:focused {
+    -fx-background-color: -c-focus, transparent;
+    -fx-border-color: -c-accent;
+}
+
+.btn-ghost:focused:hover {
+    -fx-background-color: -c-focus, -c-surface-3;
+}
+
+.btn-ghost .ikonli-font-icon {
+    -fx-icon-color: -c-text-2;
+}
+
+/* 成功・危険（文字強調）のボタンは全面を塗らず、文字色と境界線で種別を示す */
 .btn-success,
 .btn-danger {
     -fx-background-color: -c-surface;
     -fx-border-width: 1px;
-}
-
-.btn-primary {
-    -fx-text-fill: -c-accent-text;
-    -fx-border-color: -c-accent-border;
 }
 
 .btn-success {
@@ -161,7 +284,10 @@
     -fx-border-color: derive(-c-danger, -30%);
 }
 
-.btn-primary:pressed,
+.btn-danger .ikonli-font-icon {
+    -fx-icon-color: -c-danger;
+}
+
 .btn-success:pressed,
 .btn-danger:pressed {
     -fx-background-color: -c-accent-subtle;
