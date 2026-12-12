@@ -1,3 +1,4 @@
+import io.github.sushiericworkspace.sushiericservermanager.distribution.DistributionVerification
 import org.gradle.api.tasks.testing.Test
 import java.util.Properties
 import java.io.File
@@ -136,14 +137,18 @@ dependencies {
 
     // GUI 関連ライブラリ
     implementation("org.controlsfx:controlsfx:11.2.1")
-    implementation("org.kordamp.ikonli:ikonli-javafx:12.3.1")
-    implementation("org.kordamp.ikonli:ikonli-fontawesome5-pack:12.3.1")
+    implementation("io.github.mkpaz:atlantafx-base:3.0.0")
+    implementation("org.kordamp.ikonli:ikonli-javafx:12.4.0")
+    implementation("org.kordamp.ikonli:ikonli-materialdesign2-pack:12.4.0")
+
+    // バニラアイテム画像の端末内生成
+    implementation("io.github.rs0325.mcicon:mcicon-core:1.1.3")
 
     // データ・通信関連
     api("com.hierynomus:sshj:0.39.0")
     implementation("org.yaml:snakeyaml:2.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
-    implementation("com.fasterxml.jackson.core:jackson-core:2.21.5")
+    implementation("com.fasterxml.jackson.core:jackson-core:2.22.3")
 
     // ロギング
     api("org.slf4j:slf4j-api:2.0.12")
@@ -230,6 +235,10 @@ val generateAppVersion = tasks.register("generateAppVersion") {
 
 kotlin.sourceSets.named("main") {
     kotlin.srcDir(generateAppVersion)
+}
+
+kotlin.sourceSets.named("test") {
+    kotlin.srcDir("buildSrc/src/main/kotlin")
 }
 
 application {
@@ -600,51 +609,9 @@ releaseMacDmg
  */
 
 
-val developmentMarkers = listOf(
-    "io/github/sushiericworkspace/sushiericservermanager/communication/managed/",
-    "io/github/sushiericworkspace/sushiericservermanager/editor/store/ManagedEditorDataStore",
-    "io/github/sushiericworkspace/sushiericservermanager/app/ManagedConnectionDialog",
-    "io/github/sushiericworkspace/sushiericservermanager/app/ManagedApplicationFlow",
-    "io/github/sushiericworkspace/sushiericservermanager/app/Development",
-    "fxml/development/",
-    "managed/connection-bridge.py",
-    "managed/ssh-bridge.py",
-    "DevelopmentLauncher",
-    "ManagedConnectionDialog",
-    "ManagedEditorDataStore"
-)
-
-fun verifyDistributionFiles(files: Collection<File>) {
-    val jars = files.filter { it.extension == "jar" }
-    check(jars.isNotEmpty()) { "検査対象にJARがありません。" }
-    files.forEach { file ->
-        check(!file.name.contains("Development", ignoreCase = true) && file.name != "development.jar") {
-            "配布対象へ開発成果物が混入しています: $file"
-        }
-    }
-    files.filter { it.extension == "cfg" }.forEach { config ->
-        check(!config.readText().contains("DevelopmentLauncher")) { "開発入口を含む設定です: $config" }
-    }
-    jars.forEach { file ->
-        ZipFile(file).use { zip ->
-            zip.entries().asSequence().forEach { entry ->
-                check(developmentMarkers.none { entry.name.contains(it) }) {
-                    "配布JARへ開発機能が混入しています: $file!${entry.name}"
-                }
-                if (entry.name.endsWith(".class")) {
-                    val body = zip.getInputStream(entry).use { it.readBytes().toString(Charsets.ISO_8859_1) }
-                    check(developmentMarkers.none { body.contains(it) }) {
-                        "配布クラスに開発型への参照があります: $file!${entry.name}"
-                    }
-                }
-            }
-        }
-    }
-}
-
 val verifyReleaseContents = tasks.register("verifyReleaseContents") {
     group = "verification"
-    description = "通常JARとruntime依存に管理接続の実装・resource・型参照が含まれないことを検査します"
+    description = "通常JARとruntime依存に管理接続の実装・resource・型参照やMinecraft素材が含まれないことを検査します"
     dependsOn(tasks.jar)
     val runtime = configurations.runtimeClasspath
     inputs.files(tasks.jar.flatMap { it.archiveFile }, runtime, combatCoreMetadata)
@@ -652,36 +619,12 @@ val verifyReleaseContents = tasks.register("verifyReleaseContents") {
         check(runtime.get().allDependencies.none { it is ProjectDependency && it.path == ":development" }) {
             "通常runtimeがdevelopmentモジュールへ依存しています。"
         }
-        verifyDistributionFiles(runtime.get().files + tasks.jar.get().archiveFile.get().asFile)
+        DistributionVerification.verifyDistributionFiles(runtime.get().files + tasks.jar.get().archiveFile.get().asFile)
 
         check(runtime.get().files.none { it.name.startsWith("minecraft-text-") }) {
             "製品runtimeに不要なMinecraft文字描画ライブラリが含まれています。"
         }
-        ZipFile(tasks.jar.get().archiveFile.get().asFile).use { jar ->
-            val entries = jar.entries().asSequence().filterNot { it.isDirectory }.toList()
-            check(entries.none { it.name.startsWith("fonts/Minecraft-") ||
-                it.name.startsWith("assets/minecraft/") || it.name.startsWith("colorfont/") }) {
-                "製品JARにMinecraft抽出素材または開発fixtureが含まれています。"
-            }
-            val manifest = Properties().apply {
-                load(jar.getInputStream(jar.getEntry("preview-assets.properties")
-                    ?: error("プレビュー素材一覧が製品JARにありません")))
-            }
-            manifest.stringPropertyNames().forEach { path ->
-                val entry = jar.getEntry(path) ?: error("プレビュー素材が製品JARにありません: $path")
-                val hash = jar.getInputStream(entry).use { stream ->
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val read = stream.read(buffer)
-                        if (read < 0) break
-                        digest.update(buffer, 0, read)
-                    }
-                    digest.digest().joinToString("") { "%02x".format(it) }
-                }
-                check(hash == manifest.getProperty(path)) { "配布用プレビュー素材のhashが不一致です: $path" }
-            }
-        }
+        DistributionVerification.verifyMainJarContents(tasks.jar.get().archiveFile.get().asFile)
         if (dataModelReleaseVersion != null) {
             check(runtime.get().files.none { it.name.startsWith("sushieric-datamodel-editor-dev-") }) {
                 "正式配布へ開発SushiEricDataModelが混入しています。"
@@ -897,7 +840,7 @@ val verifyReleaseDistribution = tasks.register("verifyReleaseDistribution") {
     dependsOn("installDist", verifyReleaseContents, recordCombatCoreDependency)
     val libs = layout.buildDirectory.dir("install/$appName/lib")
     inputs.dir(libs)
-    doLast { verifyDistributionFiles(libs.get().asFile.walkTopDown().filter { it.isFile }.toList()) }
+    doLast { DistributionVerification.verifyDistributionFiles(libs.get().asFile.walkTopDown().filter { it.isFile }.toList()) }
 }
 
 // すべてのOS包装は、検査した通常配布だけを入力にします。
@@ -907,7 +850,7 @@ listOf("packageWindowsAppImage", "packageWindowsInstaller", "packageMacAppImage"
 listOf("packageWindowsAppImage", "packageMacAppImage").forEach { name ->
     tasks.named(name) {
         doLast {
-            verifyDistributionFiles(file(appImageOutputDir).walkTopDown().filter { it.isFile }.toList())
+            DistributionVerification.verifyDistributionFiles(file(appImageOutputDir).walkTopDown().filter { it.isFile }.toList())
         }
     }
 }
@@ -921,6 +864,6 @@ tasks.register("verifyPackagedApplication") {
         val directory = file(location)
         check(directory.isDirectory) { "展開済みアプリがありません: $directory" }
         val files = directory.walkTopDown().filter { it.isFile }.toList()
-        verifyDistributionFiles(files)
+        DistributionVerification.verifyDistributionFiles(files)
     }
 }
