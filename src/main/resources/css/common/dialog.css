@@ -34,11 +34,6 @@
     -fx-background-color: -fx-bg-deep;
 }
 
-.dialog-pane .btn-primary {
-    -fx-text-fill: -fx-accent-color;
-    -fx-border-color: -fx-accent-color;
-}
-
 .dialog-pane .btn-danger {
     -fx-text-fill: -fx-danger-color;
     -fx-border-color: -fx-danger-color;

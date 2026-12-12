@@ -11,6 +11,23 @@
 
 スクロールバーはopacityと占有寸法だけを0にし、ScrollPaneやVirtualFlow、値変更、wheel・trackpad・キー操作を維持します。入力欄へフォーカスが移ると、祖先ScrollPaneの表示範囲へ入るように位置を調整します。データ一覧の仮想化と既存選択処理を変更しません。
 
+## 共通部品
+
+`ui.component`の部品は色をCSSクラスとトークンだけで指定し、テーマの切替えへそのまま追従します。
+
+- ボタン: `.btn`（28px）・`.btn-lg`（38px・角丸8px）・`.btn-sm`（24px）で寸法を、`.btn-primary`（強調色の塗り・白文字）・`.btn-ghost`（枠と下地なし）・`.btn-danger`（危険色の文字と枠）・`.btn-danger-solid`（危険色の塗り）で種類を指定します。`.btn`を付けない`.button`は入力欄と同じ30pxです。
+- 図柄: `AppIcons.create`でMaterial Design Icons 2の`FontIcon`を作り、寸法はレール20・ツールバーと見出し16・一覧14・チップ12を使います。色はボタン・チップ・通知帯などのCSSが`-fx-icon-color`で文字色に合わせます。図柄だけのボタンは`AppIcons.graphicOnly`で作り、`text`に操作名を残したまま`ContentDisplay.GRAPHIC_ONLY`と同じ文言のツールチップで表示します。
+- `StatusChip`: `DocumentStatus`の6種（未保存・このPCに保存済み・サーバー基準と一致・反映基準未取得・結果不明・反映確認中）を、点・チェック・警告図柄・進捗の形と文言で示します。
+- `InfoBarView`・`InfoBarStack`: warning・danger・infoの通知帯です。範囲・本文・右端の操作を並べ、`InfoBarStack`は2本を超える分を2本目の「ほか n 件」に畳みます。
+- `ToastView`（角丸10px・中の影）、`KeycapLabel`（`.kbd`、等幅11px・下枠2px）、`CardView`（角丸8px・影なし。`collapsible`で見出しのボタンから折りたたみ）を使います。表示位置や表示時間は置く画面が決めます。
+
+`ItemIconSlotView`は`IconSlotSize`の寸法（IDタブ16・ツリー20・プレビュー20・一覧24/32・作業台36（枠52）・結果44（枠68）・概要64）で、`IconSlotState`の5状態を表示します。
+
+- `Ready`: 画像を元の寸法の整数倍（元が大きいときは整数分の1）へ最近傍で変換し、余白で枠に合わせます。変換した画像は`(imageKey, 寸法)`ごとに共有します（最大1024件）。`imageKey`は画像の内容が変わるたびに別の値にします。
+- `Generating`: 左から右へ流れる明暗を出します。すべての枠で1つの`Timeline`を共有し、表示中のWindowにない枠・`visible`が`false`の枠は購読を外します。購読がなくなるか、購読するすべての枠のSceneが動きを減らす設定（`Scene.preferences.reducedMotion`）なら`Timeline`を止め、明暗を静止表示にします。祖先ノードの`visible`は監視しません。
+- `Ungenerated`・`Failed`: 同梱の`images/preview/item.png`を無彩色にして表示します。短縮ID（先頭8文字）は外寸48px以上の枠か作業台スロットのときだけ重ねます。`Failed`は右上にdangerの点を足し、`message`をツールチップに出します。
+- `Missing`: `images/preview/missing.png`とdangerの破線枠を出し、`detail`をツールチップに出します。
+
 ## 検証
 
 設定の既定値・既存項目保持・保存形式、開いたScene/Alert/Tooltipへの追従、Window監視の解除/再表示、一万件一覧での非表示bar・wheel/キー・末尾選択/仮想化、表示外のエラー入力欄へのフォーカスを回帰テストで確認します。
