@@ -8,7 +8,10 @@ import io.github.rs0325.mcicon.ProgressListener
 import io.github.rs0325.mcicon.RenderRequest
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.identity.VanillaBlockId
 import io.github.sushiericworkspace.sushiericdatamodel.data.core.identity.VanillaItemId
+import io.github.sushiericworkspace.sushiericdatamodel.data.item.model.HeadSkinData
+import io.github.sushiericworkspace.sushiericdatamodel.data.item.model.ItemBaseDataView
 import io.github.sushiericworkspace.sushiericservermanager.editor.render.PreviewResources
+import io.github.sushiericworkspace.sushiericservermanager.icon.head.HeadSkinCacheRepository
 import javafx.scene.image.Image
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -30,9 +33,12 @@ import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -190,7 +196,14 @@ class ItemIconService internal constructor(
     private val imageLoader: (Path) -> Image,
     private val bundledImageLoader: (String) -> Image,
     private val generationIdSupplier: () -> String,
-    private val progressThrottleMillis: Long
+    private val progressThrottleMillis: Long,
+    private val headSkinRepository: HeadSkinCacheRepository = HeadSkinCacheRepository(
+        headSkinsDir = paths.headSkinsDir,
+        offline = offline,
+        size = iconSize,
+        imageLoader = imageLoader
+    ),
+    private val headSkinDebounceMillis: Long = DEFAULT_HEAD_SKIN_DEBOUNCE_MILLIS
 ) : AutoCloseable {
 
     /**
@@ -255,6 +268,11 @@ class ItemIconService internal constructor(
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "item-icon-service").apply { isDaemon = true }
     }
+    private val headSkinScheduler: ScheduledExecutorService = Executors.newScheduledThreadPool(2) { runnable ->
+        Thread(runnable, "head-skin-worker").apply { isDaemon = true }
+    }
+    private val pendingHeadSkinTasks = ConcurrentHashMap<String, ScheduledFuture<*>>()
+    private val inFlightHeadSkinKeys = ConcurrentHashMap.newKeySet<String>()
 
     private val placeholderItemImage: Image by lazy { bundledImageLoader(PreviewResources.ITEM) }
     private val missingSymbolImage: Image by lazy { bundledImageLoader(PreviewResources.MISSING) }
@@ -336,6 +354,66 @@ class ItemIconService internal constructor(
         }
         transitionToNotify.second?.let(::notifyListeners)
         return transitionToNotify.first
+    }
+
+    /**
+     * [ItemBaseDataView] からアイコンを解決する。
+     *
+     * `vanillaId` が `player_head` かつ有効な [HeadSkinData] が指定されている場合は、
+     * キャッシュ済みの等角 3 面ヘッド画像を優先して返す。未キャッシュかつオンライン時は
+     * デバウンス付きでバックグラウンド取得・合成を開始し、完了まではバニラ `player_head` 画像
+     * （`isFallbackSkin = true`）または共通記号を即座に返す。
+     */
+    fun resolveItem(item: ItemBaseDataView): ItemIconResolution {
+        val vanillaId = item.itemDetail.vanillaId
+        val headSkin = item.itemDetail.headSkin
+        if (IconManifestIndex.canonicalize(vanillaId.value) == "minecraft:$PLAYER_HEAD_VANILLA_ID" &&
+            headSkin != null &&
+            headSkin.value.isNotBlank()
+        ) {
+            return resolvePlayerHead(headSkin, debounceKey = item.internalId.value)
+        }
+        return resolveItem(vanillaId)
+    }
+
+    private fun resolvePlayerHead(headSkin: HeadSkinData, debounceKey: String): ItemIconResolution {
+        if (!closed.get()) {
+            val cached = runCatching { headSkinRepository.resolveCached(headSkin) }.getOrNull()
+            if (cached != null) return cached
+
+            if (!offline) {
+                scheduleHeadSkinFetch(headSkin, debounceKey)
+            }
+        }
+
+        return when (val fallback = resolve(PLAYER_HEAD_VANILLA_ID)) {
+            is ItemIconResolution.Ready -> fallback.copy(isFallbackSkin = true)
+            else -> fallback
+        }
+    }
+
+    private fun scheduleHeadSkinFetch(headSkin: HeadSkinData, debounceKey: String) {
+        val canonicalKey = headSkinRepository.canonicalRequestKey(headSkin) ?: return
+        if (inFlightHeadSkinKeys.contains(canonicalKey)) return
+
+        val task = headSkinScheduler.schedule({
+            pendingHeadSkinTasks.remove(debounceKey)
+            if (closed.get()) return@schedule
+            if (!inFlightHeadSkinKeys.add(canonicalKey)) return@schedule
+            try {
+                val resolved = runCatching { headSkinRepository.fetchAndRender(headSkin) }
+                    .onFailure { logger.warn("ヘッドスキンの取得・合成に失敗しました: {}", canonicalKey, it) }
+                    .getOrNull()
+                if (resolved != null && !closed.get()) {
+                    notifyListeners(stateRef.get())
+                }
+            } finally {
+                inFlightHeadSkinKeys.remove(canonicalKey)
+            }
+        }, headSkinDebounceMillis, TimeUnit.MILLISECONDS)
+
+        val previous = pendingHeadSkinTasks.put(debounceKey, task)
+        previous?.cancel(false)
     }
 
     /**
@@ -507,11 +585,15 @@ class ItemIconService internal constructor(
             // 先にメモリ索引と LRU キャッシュを無効化してからディスク削除する
             activeIndexRef.set(null)
             clearMemoryCache()
+            pendingHeadSkinTasks.values.forEach { it.cancel(false) }
+            pendingHeadSkinTasks.clear()
+            headSkinRepository.clearMemoryCache()
 
             val deleteSucceeded = try {
                 paths.deleteSafely(paths.activeGenerationFile)
                 paths.deleteSafely(paths.stagingGenerationFile)
                 paths.deleteSafely(paths.outputsDir)
+                paths.deleteSafely(paths.headSkinsDir)
                 if (includeMcAssets) {
                     paths.deleteSafely(paths.mcAssetsDir)
                 }
@@ -548,6 +630,9 @@ class ItemIconService internal constructor(
 
         activeIndexRef.set(null)
         clearMemoryCache()
+        pendingHeadSkinTasks.values.forEach { it.cancel(false) }
+        pendingHeadSkinTasks.clear()
+        headSkinRepository.clearMemoryCache()
 
         val (job, token) = synchronized(operationLock) {
             runningJob to activeCancellation
@@ -567,6 +652,12 @@ class ItemIconService internal constructor(
             }
         } finally {
             runCatching { engine.close() }
+            headSkinScheduler.shutdown()
+            runCatching {
+                if (!headSkinScheduler.awaitTermination(5, TimeUnit.SECONDS)) {
+                    headSkinScheduler.shutdownNow()
+                }
+            }
             executor.shutdown()
             runCatching {
                 if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
@@ -1091,6 +1182,8 @@ class ItemIconService internal constructor(
         private const val DEFAULT_MAX_CACHE_ENTRIES: Int = 512
         private const val DEFAULT_MAX_CACHE_BYTES: Long = 32L * 1024L * 1024L
         private const val DEFAULT_PROGRESS_THROTTLE_MILLIS: Long = 100L
+        private const val DEFAULT_HEAD_SKIN_DEBOUNCE_MILLIS: Long = 500L
+        private const val PLAYER_HEAD_VANILLA_ID: String = "player_head"
         private const val CLOSE_WAIT_TIMEOUT_SECONDS: Long = 45L
         private const val ATOMIC_MOVE_MAX_ATTEMPTS: Int = 3
 
