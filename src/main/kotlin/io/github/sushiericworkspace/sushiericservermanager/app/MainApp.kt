@@ -11,6 +11,7 @@ import javafx.application.Platform
 import javafx.stage.Stage
 import kotlin.concurrent.thread
 import io.github.sushiericworkspace.sushiericservermanager.editor.session.EditorSession
+import io.github.sushiericworkspace.sushiericservermanager.icon.ItemIconService
 
 /**
  * JavaFX アプリケーションのメインライフサイクルを管理するクラス。
@@ -43,6 +44,7 @@ open class MainApp : Application() {
     }
 
     override fun stop() {
+        ItemIconService.closeSharedIfInitialized()
         val session = EditorSession
         if (session.connection != null) {
             session.connection?.abort()
