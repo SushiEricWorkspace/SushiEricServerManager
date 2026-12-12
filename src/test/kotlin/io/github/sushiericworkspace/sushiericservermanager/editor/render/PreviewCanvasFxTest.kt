@@ -124,6 +124,28 @@ class PreviewCanvasFxTest {
                     export(window.scene.snapshot(null), "editor-narrow-$theme")
                 }
             }
+            // 左右分割相当: 中央領域がフォームとプレビューの最小幅合計を下回る
+            fx { stage!!.width = 820.0 }
+            Thread.sleep(250)
+            fx {
+                val root = stage!!.scene.root
+                root.applyCss(); root.layout()
+                val mainScroll = root.lookup("#mainScroll") as ScrollPane
+                val preview = main.mainContentContainer.children.filterIsInstance<ScrollPane>().single { it.content === imageView }
+                for (scroll in listOf(mainScroll, preview)) {
+                    val bar = scroll.lookupAll(".scroll-bar").filterIsInstance<ScrollBar>().single { it.parent === scroll && it.orientation == Orientation.HORIZONTAL }
+                    assertTrue(bar.isVisible && bar.opacity == 1.0 && bar.height >= 12.0, "${scroll.id ?: "preview"}の横スクロールバーを操作できません")
+                    scroll.hvalue = scroll.hmax
+                    root.layout()
+                }
+                val image = imageView.localToScene(imageView.layoutBounds)
+                for (scroll in listOf(mainScroll, preview)) {
+                    val viewport = scroll.lookup(".viewport")
+                    val area = viewport.localToScene(viewport.layoutBounds)
+                    assertTrue(image.maxX <= area.maxX + 2.0, "プレビュー右端へ到達できません: $image / $area")
+                }
+                export(stage.scene.snapshot(null), "editor-split")
+            }
             fx { PreviewCanvas(data, imageView).refreshPreview() }
             val component = data.display.mutableLore.single().single().toComponent()
             assertEquals(originalHash, componentHash(component))
