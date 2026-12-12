@@ -1,7 +1,10 @@
 package io.github.sushiericworkspace.sushiericservermanager.ui.theme
 
+import atlantafx.base.theme.PrimerDark
+import atlantafx.base.theme.PrimerLight
 import io.github.sushiericworkspace.sushiericservermanager.config.AppSettingsManager
 import io.github.sushiericworkspace.sushiericservermanager.config.AppTheme
+import javafx.application.Application
 import javafx.application.ColorScheme
 import javafx.application.Platform
 import javafx.beans.value.ChangeListener
@@ -11,10 +14,15 @@ import javafx.scene.Scene
 import javafx.scene.control.ScrollPane
 import javafx.scene.paint.Color
 import javafx.scene.layout.HeaderBar
+import javafx.scene.text.Font
 import javafx.stage.Stage
 import javafx.stage.Window
 
-/** 共通CSSをSceneとPopupへ適用し、表示中のウィンドウを選択された配色へ即時更新します。 */
+/**
+ * AtlantaFX Primerをユーザーエージェントスタイルシートとしてアプリ全体へ適用し、その上へWorkbench Calmの共通CSSを
+ * SceneとPopupごとに重ねます。配色を切り替えると表示中の全ウィンドウを即時更新します。
+ * 初回参照時に同梱のNoto Sans JP（Regular・Bold）を登録します。JavaFXスレッドから参照します。
+ */
 object ThemeManager {
     private val stylesheet = requireNotNull(javaClass.getResource("/css/common/theme.css")).toExternalForm()
     private val sceneKey = Any()
@@ -23,6 +31,10 @@ object ThemeManager {
         private set
 
     init {
+        listOf("/fonts/NotoSansJP-Regular.otf", "/fonts/NotoSansJP-Bold.otf").forEach { path ->
+            javaClass.getResourceAsStream(path)!!.use { Font.loadFont(it, 13.0) }
+        }
+        applyUserAgentStylesheet()
         Window.getWindows().addListener(ListChangeListener { change ->
             while (change.next()) {
                 change.removed.forEach { window ->
@@ -46,6 +58,7 @@ object ThemeManager {
         AppSettingsManager.save(settings.copy(theme = theme))
         if (AppSettingsManager.load().theme != theme) return false
         current = theme
+        applyUserAgentStylesheet()
         Window.getWindows().toList().forEach { it.scene?.let(::apply) }
         return true
     }
@@ -66,10 +79,16 @@ object ThemeManager {
         scene.root.styleClass.removeAll("theme-light", "theme-dark")
         scene.root.styleClass.add(if (current == AppTheme.LIGHT) "theme-light" else "theme-dark")
         scene.preferences.colorScheme = if (current == AppTheme.LIGHT) ColorScheme.LIGHT else ColorScheme.DARK
-        scene.fill = Color.web(if (current == AppTheme.LIGHT) "#f7f7f7" else "#121314")
+        scene.fill = Color.web(if (current == AppTheme.LIGHT) "#f6f7f9" else "#141518")
         (scene.window as? Stage)?.let {
             HeaderBar.setSystemColorScheme(it, if (current == AppTheme.LIGHT) ColorScheme.LIGHT else ColorScheme.DARK)
         }
+    }
+
+    private fun applyUserAgentStylesheet() {
+        Application.setUserAgentStylesheet(
+            (if (current == AppTheme.LIGHT) PrimerLight() else PrimerDark()).userAgentStylesheet
+        )
     }
 
     private fun revealFocus(node: Node) {
@@ -80,7 +99,8 @@ object ThemeManager {
                 val viewport = pane.lookup(".viewport")
                 if (viewport != null && pane.content != null) {
                     val area = viewport.localToScene(viewport.layoutBounds)
-                    val target = node.localToScene(node.boundsInLocal)
+                    // 外側へ描くフォーカスの輪を含めず、部品本体を表示範囲へ入れる
+                    val target = node.localToScene(node.layoutBounds)
                     val height = pane.content.layoutBounds.height - area.height
                     val width = pane.content.layoutBounds.width - area.width
                     val dy = when {

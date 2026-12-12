@@ -347,7 +347,7 @@ class RecipeBoardFxTest {
                             assertEquals("反映予定: recipe.fx", heading.text)
                             val labels = descendants(board).filterIsInstance<Label>().filter { "recipe-board-caption" in it.styleClass }.toList()
                             assertEquals("完成数: $count", labels.single { it.text.startsWith("完成数:") }.text)
-                            val color = if (theme == AppTheme.DARK) Color.WHITE else Color.web("#25282c")
+                            val color = if (theme == AppTheme.DARK) Color.web("#e6e8ec") else Color.web("#1c1f24")
                             (labels + heading).forEach { assertEquals(color, it.textFill, "$theme ${it.text}") }
                             descendants(board).filterIsInstance<Button>().filter { "recipe-slot" in it.styleClass }.forEach {
                                 assertEquals(color, it.textFill, "$theme ${it.id}")
@@ -456,7 +456,7 @@ private fun captureRecipeReview(window: Window, board: RecipeBoardView, title: S
             val heading = side.children.filterIsInstance<Label>().single()
             if (position == "top") assertTrue(heading in visible) else assertTrue(board.lookup("#recipe-ingredient-24") in visible)
             val valueLabels = descendants(board).filterIsInstance<Label>().filter { it.text.startsWith("完成数:") || it.text == "→" }.toList()
-            val color = if (theme == AppTheme.DARK) Color.WHITE else Color.web("#25282c")
+            val color = if (theme == AppTheme.DARK) Color.web("#e6e8ec") else Color.web("#1c1f24")
             (valueLabels + heading).forEach { assertEquals(color, it.textFill, "$theme ${it.text}") }
             check(active.get() && captureActive.get() && System.nanoTime() < deadline)
             export(scene.snapshot(null), imageName)

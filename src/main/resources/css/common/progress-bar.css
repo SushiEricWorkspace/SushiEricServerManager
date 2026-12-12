@@ -1,25 +1,22 @@
 /*
  * progress-bar.css
- * 役割: 進捗バーを、暗色テーマの上で埋まり具合が分かる配色にする。
- * 背景より明るいトラックの上に、アクセント色のバーを重ねる。
+ * 役割: 進捗バーを、面より一段濃いトラックの上に強調色のバーを重ねて表示する。
  */
 
 .progress-bar > .track {
-    -fx-background-color: -fx-bg-elevated;
+    -fx-background-color: -c-surface-3;
     -fx-background-insets: 0;
-    -fx-background-radius: 0;
-    -fx-border-color: -fx-line-emphasis-color;
-    -fx-border-width: 1px;
-    -fx-border-radius: 0;
+    -fx-background-radius: 999px;
+    -fx-border-width: 0;
 }
 
 .progress-bar > .bar {
-    -fx-background-color: -fx-accent-color;
+    -fx-background-color: -c-accent-solid;
     -fx-background-insets: 0;
-    -fx-background-radius: 0;
-    -fx-padding: 0.45em;
+    -fx-background-radius: 999px;
+    -fx-padding: 0.3em;
 }
 
 .progress-bar:indeterminate > .bar {
-    -fx-background-color: -fx-accent-color;
+    -fx-background-color: -c-accent-solid;
 }

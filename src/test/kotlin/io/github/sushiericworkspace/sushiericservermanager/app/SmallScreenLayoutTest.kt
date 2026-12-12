@@ -300,7 +300,8 @@ class SmallScreenLayoutTest {
                 ((bounds.minY + bounds.height / 2 - viewport.height / 2) / (content.height - viewport.height)).coerceIn(0.0, 1.0)
             root.layout()
         }
-        val bounds = node.localToScene(node.boundsInLocal)
+        // フォーカスの輪は外側へ描く装飾のため、部品本体の配置範囲で判定する
+        val bounds = node.localToScene(node.layoutBounds)
         val x = bounds.minX + bounds.width / 2
         val y = bounds.minY + bounds.height / 2
         assertTrue(x >= -1 && x <= root.scene.width + 1 && y >= -1 && y <= root.scene.height + 1,
